@@ -47,14 +47,9 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 		return 0
 	}
 	var d time.Duration
-	if secs, err := strconv.Atoi(v); err == nil {
-		if secs < 0 {
-			return 0
-		}
-		if secs > int(maxRetryAfter/time.Second) {
-			return maxRetryAfter
-		}
-		d = time.Duration(secs) * time.Second
+	if secs, err := strconv.ParseFloat(v, 64); err == nil {
+		// Fractional seconds are off-spec but sent in practice.
+		return capRetryAfter(secs)
 	} else if t, err := http.ParseTime(v); err == nil {
 		if delta := t.Sub(now); delta > 0 {
 			d = delta
@@ -66,6 +61,18 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 		d = maxRetryAfter
 	}
 	return d
+}
+
+// capRetryAfter converts server-sent seconds to a delay in
+// [0, maxRetryAfter]. NaN and negative values are no hint.
+func capRetryAfter(secs float64) time.Duration {
+	if !(secs > 0) {
+		return 0
+	}
+	if secs >= maxRetryAfter.Seconds() {
+		return maxRetryAfter
+	}
+	return time.Duration(secs * float64(time.Second))
 }
 
 // backoffUnit is the exponential base; a package var so tests can shrink
@@ -174,13 +181,13 @@ func (p RetryPolicy) backoffCap() time.Duration {
 }
 
 // permanentError reports a pre-response failure no retry can fix: a request
-// that cannot be built, or a TLS certificate that does not verify (unknown
-// authority, wrong host, expired). Everything else at the transport level
-// (DNS, dial, reset, timeout) stays retryable.
+// that cannot be built, a stream past the size cap, or a TLS certificate that
+// does not verify (unknown authority, wrong host, expired). Everything else
+// at the transport level (DNS, dial, reset, timeout) stays retryable.
 func permanentError(err error) bool {
 	var ce *ConfigError
 	var cv *tls.CertificateVerificationError
-	return errors.As(err, &ce) || errors.As(err, &cv)
+	return errors.As(err, &ce) || errors.As(err, &cv) || errors.Is(err, errStreamTooLarge)
 }
 
 // terminalError marks an attempt failure that must never be retried
@@ -263,8 +270,8 @@ func (pc *providerClient) withRetryN(ctx context.Context, n int, op func() (time
 		}
 		switch {
 		case apiErr.Status == http.StatusTooManyRequests:
-			if billingExhausted(apiErr) {
-				// Permanent: only a recharge fixes this.
+			if !apiErr.Retryable {
+				// Permanent: exhausted billing, or x-should-retry: false.
 				pc.emitAttempt(ctx, apiErr, 0)
 				return apiErr
 			}

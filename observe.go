@@ -3,7 +3,6 @@ package llm
 import (
 	"context"
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -95,26 +94,4 @@ func (pc *providerClient) emitAttempt(ctx context.Context, err error, delay time
 	ev.Err = pc.redactErr(err)
 	defer func() { _ = recover() }()
 	pc.opts.attempt(ev)
-}
-
-// redactedError carries err's text with the API key masked; the original
-// stays reachable through errors.Is/As.
-type redactedError struct {
-	msg string
-	err error
-}
-
-func (e *redactedError) Error() string { return e.msg }
-func (e *redactedError) Unwrap() error { return e.err }
-
-// redactErr masks the provider API key if a transport error echoed it.
-func (pc *providerClient) redactErr(err error) error {
-	k := pc.cfg.APIKey
-	if err == nil || k == "" {
-		return err
-	}
-	if m := err.Error(); strings.Contains(m, k) {
-		return &redactedError{msg: strings.ReplaceAll(m, k, "[redacted]"), err: err}
-	}
-	return err
 }

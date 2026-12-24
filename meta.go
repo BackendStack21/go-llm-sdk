@@ -13,10 +13,16 @@ import (
 // ResponseMeta is provider-reported response metadata. Every field is
 // provider-reported or zero — never guessed.
 type ResponseMeta struct {
-	ID        string // provider response/message id; "" when not reported
-	Model     string // model reported by the provider; "" when not reported
-	RequestID string // from the x-request-id family of response headers
-	RateLimit RateLimit
+	ID    string // provider response/message id; "" when not reported
+	Model string // model reported by the provider; "" when not reported
+	// StopReason is the provider's own stop reason, verbatim
+	// ("pause_turn", "schema_enforcement_failed", "MALFORMED_FUNCTION_CALL",
+	// …). FinishReason is its canonical mapping, which is "" for reasons
+	// without an equivalent. The Responses API reports its status, or the
+	// incomplete reason.
+	StopReason string
+	RequestID  string // from the x-request-id family of response headers
+	RateLimit  RateLimit
 }
 
 // RateLimit is the provider-reported rate-limit headroom.

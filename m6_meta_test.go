@@ -142,22 +142,24 @@ func TestM6_MetaFailedAttemptHeadersDoNotLeak(t *testing.T) {
 	}
 }
 
-// Absent data stays zero on every format.
+// Absent data stays zero on every format; the stop reason these bodies do
+// carry is the only field set.
 func TestM6_MetaAbsentIsZero(t *testing.T) {
 	for _, c := range []struct {
 		format Format
 		id     string
 		body   string
+		stop   string
 	}{
-		{FormatOpenAI, "openai", `{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`},
-		{FormatAnthropic, "anthropic", `{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`},
-		{FormatGemini, "gemini", `{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}`},
+		{FormatOpenAI, "openai", `{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`, "stop"},
+		{FormatAnthropic, "anthropic", `{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`, "end_turn"},
+		{FormatGemini, "gemini", `{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}`, "STOP"},
 	} {
 		srv := metaSrv(t, false, "application/json", nil, c.body)
 		cc := newTestClient(t, ProviderConfig{ID: c.id, Format: c.format, BaseURL: srv.URL, APIKey: "k"}, srv)
 		res, _ := m2Run(t, cc, m2Req(), false)
-		if res.Meta != (ResponseMeta{}) {
-			t.Errorf("%s: Meta = %+v, want zero", c.format, res.Meta)
+		if res.Meta != (ResponseMeta{StopReason: c.stop}) {
+			t.Errorf("%s: Meta = %+v, want only StopReason %q", c.format, res.Meta, c.stop)
 		}
 	}
 }
@@ -168,7 +170,7 @@ func TestM6_MetaNonSSEStreamFallback(t *testing.T) {
 		`{"id":"chatcmpl-9","model":"gpt-z","choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`)
 	cc := newTestClient(t, ProviderConfig{ID: "openai", Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k"}, srv)
 	res, _ := m2Run(t, cc, m2Req(), true)
-	want := ResponseMeta{ID: "chatcmpl-9", Model: "gpt-z", RequestID: "req-123", RateLimit: metaFullRL}
+	want := ResponseMeta{ID: "chatcmpl-9", Model: "gpt-z", StopReason: "stop", RequestID: "req-123", RateLimit: metaFullRL}
 	if res.Meta != want {
 		t.Errorf("Meta = %+v, want %+v", res.Meta, want)
 	}

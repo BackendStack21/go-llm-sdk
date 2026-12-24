@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 )
@@ -92,30 +91,15 @@ func cloneModels(in []Model) []Model {
 
 // get performs a GET with auth headers and a bounded body read.
 func (pc *providerClient) get(ctx context.Context, url string) ([]byte, time.Duration, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, 0, &ConfigError{Msg: "build request: " + err.Error()}
+	data, _, ra, err := pc.exchange(ctx, pc.buffered(), httpExchange{
+		method: http.MethodGet, url: url, accept: "application/json",
+		limit: maxModelsResponseSize, what: "models response", noPerCall: true,
+	})
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		err = &retryAfterError{err: err, ra: ra}
 	}
-	req.Header.Set("Accept", "application/json")
-	pc.setHeaders(req.Header, nil)
-
-	resp, err := doObserved(ctx, pc.buffered(), req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsResponseSize+1))
-	if err != nil {
-		return nil, 0, err
-	}
-	if len(data) > maxModelsResponseSize {
-		return nil, 0, terminal(fmt.Errorf("llm: models response exceeds %d bytes", maxModelsResponseSize))
-	}
-	ra := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return data, ra, &retryAfterError{err: pc.httpError(resp.StatusCode, data), ra: ra}
-	}
-	return data, ra, nil
+	return data, ra, err
 }
 
 // ── OpenAI-format model listing ──────────────────────────────────────────

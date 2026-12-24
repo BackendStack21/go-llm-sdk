@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -38,6 +39,10 @@ type learnOnce struct {
 	forceBuffered     atomic.Bool
 	forceResponses    atomic.Bool
 	forceNoneEffort   atomic.Bool
+	// thinkingOff maps a model to the thinking.type it takes for Thinking
+	// "disabled" (absent = "disabled"). Per model, unlike the flags: one
+	// Anthropic provider serves models with different rules.
+	thinkingOff sync.Map
 }
 
 type providerClient struct {
@@ -132,6 +137,15 @@ func (pc *providerClient) idleTimeout() time.Duration {
 // errStreamStop is the internal sentinel for a clean stream end.
 var errStreamStop = errors.New("llm: stream complete")
 
+// maxStreamSize bounds the event payload of one SSE stream. The accumulator
+// keeps the whole generation in memory, so an endless stream would otherwise
+// grow until the deadline. The cap is far above a real generation: SSE
+// framing costs a few hundred bytes per token. A var so tests can shrink it.
+var maxStreamSize = 256 << 20
+
+// errStreamTooLarge ends a stream past maxStreamSize; never retried.
+var errStreamTooLarge = errors.New("llm: stream exceeds the size limit")
+
 // errPrematureClose marks a 200+SSE stream the provider closed before its
 // completion signal; retryable only before the first delta.
 var errPrematureClose = errors.New("llm: provider closed the stream before completion")
@@ -202,7 +216,7 @@ func (pc *providerClient) buildChatRequest(req *ChatRequest, model string, strea
 func (pc *providerClient) buildFormatBody(req *ChatRequest, model string, stream bool) ([]byte, string, error) {
 	switch pc.cfg.Format {
 	case FormatAnthropic:
-		body, err := buildAnthropicRequestQ(req, model, stream, pc.cfg.Quirks)
+		body, err := buildAnthropicRequestQ(req, model, stream, pc.cfg.Quirks, pc.thinkingOff(req, model))
 		return body, pc.base + "/v1/messages", err
 	case FormatGemini:
 		body, err := buildGeminiRequest(req, model, stream)
@@ -336,12 +350,21 @@ func (pc *providerClient) httpError(status int, body []byte) *APIError {
 	case FormatAnthropic:
 		var eb struct {
 			Error struct {
-				Type    string `json:"type"`
-				Message string `json:"message"`
+				Type    string          `json:"type"`
+				Message string          `json:"message"`
+				Details json.RawMessage `json:"details"`
 			} `json:"error"`
 		}
 		if json.Unmarshal(body, &eb) == nil && eb.Error.Message != "" {
 			msg, code = eb.Error.Message, eb.Error.Type
+			// A spend cap arrives as an ordinary rate_limit_error; only the
+			// details tell them apart.
+			var d struct {
+				ErrorCode string `json:"error_code"`
+			}
+			if json.Unmarshal(eb.Error.Details, &d) == nil && d.ErrorCode == anthropicSpendLimitCode {
+				code = d.ErrorCode
+			}
 		}
 	case FormatGemini:
 		var eb struct {
@@ -379,13 +402,14 @@ func (pc *providerClient) httpError(status int, body []byte) *APIError {
 	}
 	if msg == "" && len(body) > 0 {
 		b := body
-		if len(b) > maxErrorBodyPreview {
-			b = b[:maxErrorBodyPreview]
+		// Mask before cutting: a key split by the cut would survive in part.
+		msg = pc.redact(string(b))
+		if len(msg) > maxErrorBodyPreview {
+			msg = msg[:maxErrorBodyPreview]
 		}
-		msg = string(b)
 	}
-	e.Message, e.Code = msg, code
-	if e.Status == http.StatusTooManyRequests && billingExhausted(e) {
+	e.Message, e.Code = pc.redact(msg), pc.redact(code)
+	if billingExhausted(e) {
 		// Permanent billing/resource exhaustion: never retryable — fail
 		// fast instead of burning the backoff ladder.
 		e.Retryable = false
@@ -393,34 +417,13 @@ func (pc *providerClient) httpError(status int, body []byte) *APIError {
 	return e
 }
 
-// post sends one HTTP request and reads the full body (capped). Non-2xx
-// responses return an *APIError with the Retry-After hint alongside.
+// post sends one JSON request and reads the full body (see exchange).
 func (pc *providerClient) post(ctx context.Context, client *http.Client, url string, body []byte) (data []byte, hdr http.Header, ra time.Duration, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, nil, 0, &ConfigError{Msg: "build request: " + err.Error()}
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	pc.setHeaders(req.Header, reqHeadersFrom(ctx))
-
-	resp, err := doObserved(ctx, client, req)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err = io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	if len(data) > maxResponseSize {
-		return nil, nil, 0, terminal(fmt.Errorf("llm: response exceeds %d bytes", maxResponseSize))
-	}
-	ra = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return data, resp.Header, ra, pc.httpError(resp.StatusCode, data)
-	}
-	return data, resp.Header, ra, nil
+	return pc.exchange(ctx, client, httpExchange{
+		method: http.MethodPost, url: url, body: body,
+		ctype: "application/json", accept: "application/json",
+		limit: maxResponseSize, what: "response",
+	})
 }
 
 // ── error classification helpers ─────────────────────────────────────────
@@ -475,13 +478,21 @@ func streamRejected(e *APIError) bool {
 	return false
 }
 
+// anthropicSpendLimitCode is error.details.error_code of a 429 raised by a
+// workspace or organization spend limit, which resets monthly.
+const anthropicSpendLimitCode = "enforced_spend_limit_reached"
+
 // billingExhausted reports whether a 429 is really a permanent
 // billing/resource failure (e.g. Z.ai "Insufficient balance or no resource
-// package", OpenAI "insufficient_quota"). Only a recharge fixes it, so
-// running the full backoff ladder is wasted time.
+// package", OpenAI "insufficient_quota", Anthropic's enforced spend limit).
+// Only a recharge or a raised limit fixes it, so running the full backoff
+// ladder is wasted time.
 func billingExhausted(e *APIError) bool {
 	if e == nil || e.Status != http.StatusTooManyRequests {
 		return false
+	}
+	if e.Code == "insufficient_quota" || e.Code == anthropicSpendLimitCode {
+		return true
 	}
 	m := strings.ToLower(e.Message)
 	return strings.Contains(m, "insufficient balance") ||
@@ -505,7 +516,9 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 	ctx, cancel := context.WithTimeout(ctx, pc.requestTimeout())
 	defer cancel()
 	var res *ChatResult
+	var off string
 	err := pc.withRetry(ctx, func() (time.Duration, error) {
+		off = pc.thinkingOff(req, model)
 		body, url, err := pc.buildChatRequest(req, model, false)
 		if err != nil {
 			return 0, terminal(err)
@@ -518,7 +531,7 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 		res.withHeaderMeta(hdr)
 		return 0, terminal(err)
 	}, func(apiErr *APIError) bool {
-		return pc.learnFromChatError(req, apiErr)
+		return pc.learnThinkingOff(req, model, off, apiErr) || pc.learnFromChatError(req, apiErr)
 	})
 	if err != nil {
 		return nil, err
@@ -558,6 +571,11 @@ func (pc *providerClient) jsonTool(req *ChatRequest) string {
 // parseResponse dispatches format-specific buffered parsing. jsonTool
 // names the Anthropic JSON-mode tool to fold into Content ("" = off).
 func (pc *providerClient) parseResponse(data []byte, url, jsonTool string) (*ChatResult, error) {
+	res, err := pc.parseFormatResponse(data, url, jsonTool)
+	return res, pc.redactErr(err) // a 2xx error envelope is provider text too
+}
+
+func (pc *providerClient) parseFormatResponse(data []byte, url, jsonTool string) (*ChatResult, error) {
 	switch pc.cfg.Format {
 	case FormatAnthropic:
 		res, err := parseAnthropicResponse(data)
@@ -621,6 +639,7 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 			// this call's remaining budget, never a fresh one.
 			return pc.call(deadlineCtx, req, model)
 		}
+		off := pc.thinkingOff(req, model)
 		body, url, err := pc.buildChatRequest(req, model, true)
 		if err != nil {
 			return nil, err
@@ -631,6 +650,9 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 		}
 
 		out := pc.attemptStream(deadlineCtx, url, body, attemptMapper, onDelta, len(req.Tools) > 0, pc.jsonTool(req))
+		if out.apiErr != nil && !out.learnRetry {
+			out.learnRetry = pc.learnThinkingOff(req, model, off, out.apiErr)
+		}
 		switch {
 		case out.bufferedResponse:
 			// A successful HTTP response already contains this generation.
@@ -727,13 +749,13 @@ func (o *streamOutcome) success() bool {
 // attemptStream performs one streaming attempt. learnEffort enables the
 // reasoning_effort learn-once trigger (set when the request carries tools).
 func (pc *providerClient) attemptStream(ctx context.Context, url string, body []byte, mapper streamEventMapper, onDelta func(Delta) error, learnEffort bool, jsonTool string) streamOutcome {
-	req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, rerr := pc.newRequest(ctx, httpExchange{
+		method: http.MethodPost, url: url, body: body,
+		ctype: "application/json", accept: "text/event-stream",
+	})
 	if rerr != nil {
-		return streamOutcome{err: &ConfigError{Msg: "build request: " + rerr.Error()}}
+		return streamOutcome{err: rerr}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	pc.setHeaders(req.Header, reqHeadersFrom(ctx))
 
 	resp, derr := doObserved(ctx, pc.streamHTTP, req)
 	if derr != nil {
@@ -742,9 +764,7 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		ra := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		e := pc.httpError(resp.StatusCode, data)
+		_, e, ra := pc.errorResponse(resp)
 		switch {
 		case streamOptionsRejected(e):
 			pc.engageLearn(&pc.learn.dropStreamOptions, LearnDropStreamOpts, e)
@@ -804,13 +824,17 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 
 	acc := newStreamAccum()
 	acc.jsonTool = jsonTool
+	received := 0
 	perr := pumpSSE(ctx, rd, pc.idleTimeout(), func(data []byte) error {
+		if received += len(data); received > maxStreamSize {
+			return errStreamTooLarge
+		}
 		if string(bytes.TrimSpace(data)) == "[DONE]" {
 			return errStreamStop
 		}
 		deltas, done, merr := mapper(data, acc)
 		if merr != nil {
-			return merr
+			return pc.redactErr(merr)
 		}
 		for _, d := range deltas {
 			acc.emitted = true
@@ -879,7 +903,7 @@ type toolCallAccum struct {
 // thinkingAccum assembles one signed reasoning segment (ThinkingBlock).
 type thinkingAccum struct {
 	text     strings.Builder
-	sig      string
+	sig      strings.Builder
 	redacted string
 }
 
@@ -895,15 +919,20 @@ type streamAccum struct {
 	thinking          []*thinkingAccum
 	thinkingIndex     map[int]*thinkingAccum
 	finishReason      string
-	sawFinish         bool // provider sent a completion signal (even an unmapped one)
+	stopReason        string // provider's own stop reason, verbatim
+	sawFinish         bool   // provider sent a completion signal (even an unmapped one)
 	usage             Usage
-	emitted           bool   // any delta delivered to the consumer
-	thinkingSignature string // legacy single signature (last block's)
-	jsonTool          string // Anthropic JSON-mode synthetic tool name ("" = off)
-	jsonBlock         int    // content-block index of the JSON-mode tool_use (-1 = none)
-	jsonWritten       bool   // JSON-mode tool input produced any content
-	lastToolKey       int    // OpenAI-format: provider key of the most recent tool-call delta
-	metaID, metaModel string // provider-reported response id / model
+	emitted           bool           // any delta delivered to the consumer
+	thinkingSignature string         // legacy single signature (last block's)
+	signedBlock       *thinkingAccum // last block that received a signature delta
+	layout            []BlockRef     // blocks in arrival order (see finishLayout)
+	layoutOrder       []BlockKind    // the format's default order; nil = format has no layout
+	textIndex         int            // provider index of the text block being accumulated
+	jsonTool          string         // Anthropic JSON-mode synthetic tool name ("" = off)
+	jsonBlock         int            // content-block index of the JSON-mode tool_use (-1 = none)
+	jsonWritten       bool           // JSON-mode tool input produced any content
+	lastToolKey       int            // OpenAI-format: provider key of the most recent tool-call delta
+	metaID, metaModel string         // provider-reported response id / model
 }
 
 func newStreamAccum() *streamAccum {
@@ -941,6 +970,7 @@ func (a *streamAccum) call(idx int) *toolCallAccum {
 	c := &toolCallAccum{pos: len(a.calls)}
 	a.callIndex[idx] = c
 	a.calls = append(a.calls, c)
+	a.layout = append(a.layout, BlockRef{Kind: BlockToolCall})
 	a.nextCallKey = max(a.nextCallKey, idx+1)
 	return c
 }
@@ -976,7 +1006,23 @@ func (a *streamAccum) block(idx int) *thinkingAccum {
 	b := &thinkingAccum{}
 	a.thinkingIndex[idx] = b
 	a.thinking = append(a.thinking, b)
+	a.layout = append(a.layout, BlockRef{Kind: BlockThinking})
 	return b
+}
+
+// addText appends content belonging to the provider block idx, opening a
+// new text block whenever the index changes.
+func (a *streamAccum) addText(idx int, s string) {
+	if s == "" {
+		return
+	}
+	a.content.WriteString(s)
+	if n := len(a.layout); n > 0 && a.layout[n-1].Kind == BlockText && a.textIndex == idx {
+		a.layout[n-1].Len += len(s)
+		return
+	}
+	a.layout = append(a.layout, BlockRef{Kind: BlockText, Len: len(s)})
+	a.textIndex = idx
 }
 
 // noteMeta records the first non-empty provider id/model seen.
@@ -1004,11 +1050,17 @@ func (a *streamAccum) result() *ChatResult {
 		FinishReason:      a.finishReason,
 		Usage:             a.usage,
 		Refusal:           a.refusal.String(),
-		Meta:              ResponseMeta{ID: a.metaID, Model: a.metaModel},
+		Meta:              ResponseMeta{ID: a.metaID, Model: a.metaModel, StopReason: a.stopReason},
+	}
+	if a.signedBlock != nil {
+		res.ThinkingSignature = a.signedBlock.sig.String()
+	}
+	if a.layoutOrder != nil && a.jsonBlock < 0 {
+		res.Layout = finishLayout(a.layout, a.layoutOrder)
 	}
 	res.FinishReason = refusalFinish(res.FinishReason, res.Refusal)
 	for _, b := range a.thinking {
-		res.ThinkingBlocks = append(res.ThinkingBlocks, ThinkingBlock{Text: b.text.String(), Signature: b.sig, Redacted: b.redacted})
+		res.ThinkingBlocks = append(res.ThinkingBlocks, ThinkingBlock{Text: b.text.String(), Signature: b.sig.String(), Redacted: b.redacted})
 	}
 	if a.jsonBlock >= 0 && !a.jsonWritten {
 		res.Content += "{}" // JSON-mode tool with empty input, as buffered

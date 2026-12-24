@@ -38,6 +38,13 @@ type Quirks struct {
 	// synthetic tool folded back into Content. Off for the built-in anthropic
 	// provider (native structured outputs).
 	AnthropicToolJSON bool
+	// AnthropicInlineSystem: send RoleSystem messages that follow the first
+	// conversation turn in place, as role "system" entries of messages,
+	// instead of appending them to the top-level system field. That keeps
+	// the prompt-cache prefix, and the signed thinking bound to it, valid.
+	// Off by default: Opus 4.8, the 5.x models except Sonnet 5, and newer
+	// accept it; older ones answer 400.
+	AnthropicInlineSystem bool
 	// ReasoningEffort: provider accepts reasoning_effort (OpenAI, GLM-5.3+).
 	ReasoningEffort bool
 	// IncludeReasoning: the provider needs the explicit reasoning opt-in
@@ -86,7 +93,7 @@ func (c ProviderConfig) String() string {
 	b.WriteString(" Format:")
 	b.WriteString(string(c.Format))
 	b.WriteString(" BaseURL:")
-	b.WriteString(c.BaseURL)
+	b.WriteString(redactURL(c.BaseURL))
 	b.WriteString(" Authenticated:")
 	b.WriteString(strconvBool(c.APIKey != ""))
 	b.WriteString("}")
@@ -118,7 +125,7 @@ func (q Quirks) forceThinkingModel(model string) bool {
 // temperature parameter (only the provider default of 1 is accepted).
 // Matching is model-name-based and provider-agnostic: OpenAI-compatible
 // proxies serving these model IDs enforce the same constraint.
-var temperatureForbiddenModels = []string{"o1", "o3", "o4", "gpt-5", "kimi-for-coding", "k3"}
+var temperatureForbiddenModels = []string{"o1", "o3", "o4", "gpt-5", "gpt-6", "kimi-for-coding", "k3"}
 
 // modelForbidsTemperature reports whether an explicit temperature must be
 // omitted for this model.
@@ -133,10 +140,10 @@ func modelForbidsTemperature(model string) bool {
 }
 
 // completionTokenModels lists model prefixes that reject max_tokens in
-// favor of max_completion_tokens (OpenAI o-series and gpt-5 families).
+// favor of max_completion_tokens (OpenAI o-series, gpt-5 and gpt-6 families).
 // Deliberately narrower than temperatureForbiddenModels: Z.ai/Moonshot
 // models documented against max_tokens keep it.
-var completionTokenModels = []string{"o1", "o3", "o4", "gpt-5"}
+var completionTokenModels = []string{"o1", "o3", "o4", "gpt-5", "gpt-6"}
 
 // modelUsesCompletionTokens reports whether this model's token limit must
 // be sent as max_completion_tokens.
@@ -219,8 +226,12 @@ func validateProviderConfig(c ProviderConfig) error {
 	if !strings.HasPrefix(c.BaseURL, "http://") && !strings.HasPrefix(c.BaseURL, "https://") {
 		return &ConfigError{Msg: c.ID + ": base URL must start with http:// or https://"}
 	}
-	if _, err := neturl.Parse(c.BaseURL); err != nil {
+	u, err := neturl.Parse(c.BaseURL)
+	if err != nil {
 		return &ConfigError{Msg: c.ID + ": base URL is malformed"}
+	}
+	if u.Hostname() == "" {
+		return &ConfigError{Msg: c.ID + ": base URL has no host"}
 	}
 	return nil
 }

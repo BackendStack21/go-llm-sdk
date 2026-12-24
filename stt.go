@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -221,28 +220,8 @@ func parseTranscribeResponse(data []byte) (*TranscribeResult, error) {
 // postMultipart sends one transcription request and reads the full JSON
 // body (capped). Mirrors postAudio but with the multipart content type.
 func (pc *providerClient) postMultipart(ctx context.Context, url string, body []byte, ctype string) (data []byte, hdr http.Header, ra time.Duration, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, nil, 0, &ConfigError{Msg: "build request: " + err.Error()}
-	}
-	req.Header.Set("Content-Type", ctype)
-	pc.setHeaders(req.Header, reqHeadersFrom(ctx))
-
-	resp, err := doObserved(ctx, pc.buffered(), req)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err = io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	if len(data) > maxResponseSize {
-		return nil, nil, 0, terminal(fmt.Errorf("llm: response exceeds %d bytes", maxResponseSize))
-	}
-	ra = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, nil, ra, pc.httpError(resp.StatusCode, data)
-	}
-	return data, resp.Header, ra, nil
+	return pc.exchange(ctx, pc.buffered(), httpExchange{
+		method: http.MethodPost, url: url, body: body,
+		ctype: ctype, limit: maxResponseSize, what: "response",
+	})
 }

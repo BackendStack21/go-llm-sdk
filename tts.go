@@ -1,12 +1,10 @@
 package llm
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -159,31 +157,14 @@ func resolveAudioMIME(ctype, fallback string) string {
 // postAudio sends one TTS request and reads the full binary body (capped).
 // Unlike post it captures the response Content-Type and never assumes JSON.
 func (pc *providerClient) postAudio(ctx context.Context, url string, body []byte) (data []byte, ctype string, hdr http.Header, ra time.Duration, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	data, hdr, ra, err = pc.exchange(ctx, pc.buffered(), httpExchange{
+		method: http.MethodPost, url: url, body: body,
+		ctype: "application/json", limit: maxResponseSize, what: "audio response",
+	})
 	if err != nil {
-		return nil, "", nil, 0, &ConfigError{Msg: "build request: " + err.Error()}
+		return nil, "", nil, ra, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	pc.setHeaders(req.Header, reqHeadersFrom(ctx))
-
-	resp, err := doObserved(ctx, pc.buffered(), req)
-	if err != nil {
-		return nil, "", nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	ctype = resp.Header.Get("Content-Type")
-	data, err = io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
-	if err != nil {
-		return nil, "", nil, 0, err
-	}
-	if len(data) > maxResponseSize {
-		return nil, "", nil, 0, terminal(fmt.Errorf("llm: audio response exceeds %d bytes", maxResponseSize))
-	}
-	ra = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", nil, ra, pc.httpError(resp.StatusCode, data)
-	}
-	return data, ctype, resp.Header, ra, nil
+	return data, hdr.Get("Content-Type"), hdr, ra, nil
 }
 
 // ── Gemini TTS wire types ────────────────────────────────────────────────

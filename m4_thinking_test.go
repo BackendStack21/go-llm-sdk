@@ -53,6 +53,7 @@ func TestM4_AdaptivePresetsOnWire(t *testing.T) {
 		{"low", true, "low"},
 		{"medium", true, "medium"},
 		{"high", true, "high"},
+		{"xhigh", true, "xhigh"},
 		{"max", true, "max"},
 		{"", false, ""},
 		{"disabled", false, ""},
@@ -65,8 +66,8 @@ func TestM4_AdaptivePresetsOnWire(t *testing.T) {
 				t.Fatalf("thinking present = %v, want %v (%v)", has, tc.wantThink, m["thinking"])
 			}
 			if has {
-				if len(th) != 1 || th["type"] != "adaptive" {
-					t.Errorf("thinking = %v, want exactly {type:adaptive}", th)
+				if len(th) != 2 || th["type"] != "adaptive" || th["display"] != "summarized" {
+					t.Errorf("thinking = %v, want exactly {type:adaptive display:summarized}", th)
 				}
 			}
 			oc, hasOC := m["output_config"].(map[string]any)

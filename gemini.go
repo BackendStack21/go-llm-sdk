@@ -13,16 +13,19 @@ import (
 // Google Gemini generateContent format. Canonical requests translate to
 // contents/parts with systemInstruction, functionDeclarations, and
 // generationConfig.thinkingConfig; the model rides the URL path, not the
-// body. Gemini reports no tool-call ids — the SDK synthesizes call_<n>.
+// body. Calls keep the id Gemini reports (Gemini 3); for models that report
+// none the SDK synthesizes call_<n>, which never goes back on the wire.
 
 // ── request ──────────────────────────────────────────────────────────────
 
 type gmFnCall struct {
+	ID   string          `json:"id,omitempty"`
 	Name string          `json:"name"`
 	Args json.RawMessage `json:"args,omitempty"`
 }
 
 type gmFnResp struct {
+	ID       string          `json:"id,omitempty"`
 	Name     string          `json:"name"`
 	Response json.RawMessage `json:"response"`
 }
@@ -98,7 +101,7 @@ func geminiThinkingConfig(level string, explicit int) *gmThinkCfg {
 		budget = 1024
 	case "medium":
 		budget = 8192
-	case "high", "max":
+	case "high", "xhigh", "max":
 		budget = 24576
 	default: // ""
 		return nil
@@ -141,6 +144,28 @@ func geminiModelPath(model string) string {
 	return neturl.PathEscape(strings.TrimPrefix(model, "models/"))
 }
 
+// synthesizedCallID reports an id the SDK made up (call_<n>) for a call
+// Gemini reported without one.
+func synthesizedCallID(id string) bool {
+	n, ok := strings.CutPrefix(id, "call_")
+	return ok && n != "" && strings.Trim(n, "0123456789") == ""
+}
+
+// geminiSigned reports whether an assistant turn carries a thought
+// signature, i.e. came from Gemini with its own call ids. Ids from another
+// provider or the caller stay off the wire, as Gemini never saw them.
+func geminiSigned(m Message) bool {
+	if m.ThinkingSignature != "" {
+		return true
+	}
+	for _, tc := range m.ToolCalls {
+		if tc.Signature != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // buildGeminiRequest renders the canonical request in Gemini format.
 func buildGeminiRequest(req *ChatRequest, model string, stream bool) ([]byte, error) {
 	_ = model // rides the URL path
@@ -165,6 +190,7 @@ func buildGeminiRequest(req *ChatRequest, model string, stream bool) ([]byte, er
 	}
 
 	toolNameByID := make(map[string]string)
+	providerIDs := make(map[string]bool) // ids Gemini issued and expects back
 	for i := 0; i < len(req.Messages); i++ {
 		m := req.Messages[i]
 		switch m.Role {
@@ -192,9 +218,11 @@ func buildGeminiRequest(req *ChatRequest, model string, stream bool) ([]byte, er
 			}
 			out.Contents = append(out.Contents, gmContent{Role: "user", Parts: parts})
 		case RoleAssistant:
+			signed := geminiSigned(m)
 			for _, tc := range m.ToolCalls {
 				if tc.ID != "" {
 					toolNameByID[tc.ID] = tc.Name
+					providerIDs[tc.ID] = signed && !synthesizedCallID(tc.ID)
 				}
 			}
 			// Thought signatures are replayed on the part they arrived on:
@@ -204,12 +232,16 @@ func buildGeminiRequest(req *ChatRequest, model string, stream bool) ([]byte, er
 			if m.Content != "" {
 				parts = append(parts, gmPart{Text: m.Content, ThoughtSignature: m.ThinkingSignature})
 			}
-			for _, tc := range m.ToolCalls {
-				args := json.RawMessage(tc.Arguments)
-				if len(args) == 0 {
-					args = json.RawMessage("{}")
+			for j, tc := range m.ToolCalls {
+				args, err := toolArgsInput(tc, i, j)
+				if err != nil {
+					return nil, err
 				}
-				parts = append(parts, gmPart{FunctionCall: &gmFnCall{Name: tc.Name, Args: args}, ThoughtSignature: tc.Signature})
+				fc := &gmFnCall{Name: tc.Name, Args: args}
+				if providerIDs[tc.ID] {
+					fc.ID = tc.ID
+				}
+				parts = append(parts, gmPart{FunctionCall: fc, ThoughtSignature: tc.Signature})
 			}
 			if len(parts) == 0 {
 				// Gemini rejects empty parts.
@@ -236,9 +268,11 @@ func buildGeminiRequest(req *ChatRequest, model string, stream bool) ([]byte, er
 				if tm.IsError {
 					resp = wrapToolError(partsText(tm))
 				}
-				parts = append(parts, gmPart{
-					FunctionResponse: &gmFnResp{Name: name, Response: resp},
-				})
+				fr := &gmFnResp{Name: name, Response: resp}
+				if providerIDs[tm.ToolCallID] {
+					fr.ID = tm.ToolCallID
+				}
+				parts = append(parts, gmPart{FunctionResponse: fr})
 				// Images from the tool ride the same user turn as inlineData.
 				for _, p := range attachmentParts(tm) {
 					gp, err := geminiAttachment(p)
@@ -409,7 +443,9 @@ func foldGeminiParts(parts []gmRespPart, acc *streamAccum) []Delta {
 		case p.FunctionCall != nil:
 			idx := len(acc.calls)
 			c := acc.call(idx)
-			c.id = fmt.Sprintf("call_%d", idx)
+			if c.id = p.FunctionCall.ID; c.id == "" {
+				c.id = fmt.Sprintf("call_%d", idx)
+			}
 			c.name = p.FunctionCall.Name
 			args := toolArgsJSON(p.FunctionCall.Args)
 			c.args.WriteString(args)
@@ -449,7 +485,7 @@ func parseGeminiResponse(body []byte) (*ChatResult, error) {
 	if len(r.Candidates) == 0 {
 		if r.PromptFeedback != nil && r.PromptFeedback.BlockReason != "" {
 			// A blocked prompt is a completed, filtered turn.
-			return &ChatResult{FinishReason: FinishContentFilter, Usage: mapGeminiUsage(r.UsageMetadata), Meta: ResponseMeta{ID: r.ResponseID, Model: r.ModelVersion}}, nil
+			return &ChatResult{FinishReason: FinishContentFilter, Usage: mapGeminiUsage(r.UsageMetadata), Meta: ResponseMeta{ID: r.ResponseID, Model: r.ModelVersion, StopReason: r.PromptFeedback.BlockReason}}, nil
 		}
 		return nil, fmt.Errorf("llm: response has no candidates")
 	}
@@ -459,6 +495,7 @@ func parseGeminiResponse(body []byte) (*ChatResult, error) {
 	acc.noteMeta(r.ResponseID, r.ModelVersion)
 	res := acc.result()
 	res.FinishReason = geminiFinish(c.FinishReason, len(res.ToolCalls) > 0)
+	res.Meta.StopReason = c.FinishReason
 	res.Usage = mapGeminiUsage(r.UsageMetadata)
 	return res, nil
 }
@@ -494,6 +531,7 @@ func mapGeminiStreamEvent(data []byte, acc *streamAccum) ([]Delta, bool, error) 
 			// Blocked prompt: a completed content_filter turn, not a
 			// truncated stream to retry.
 			acc.finishReason = FinishContentFilter
+			acc.stopReason = c.PromptFeedback.BlockReason
 			acc.sawFinish = true
 		}
 		return nil, false, nil
@@ -501,6 +539,7 @@ func mapGeminiStreamEvent(data []byte, acc *streamAccum) ([]Delta, bool, error) 
 	cand := c.Candidates[0]
 	deltas := foldGeminiParts(cand.Content.Parts, acc)
 	if cand.FinishReason != "" {
+		acc.stopReason = cand.FinishReason
 		acc.finishReason = geminiFinish(cand.FinishReason, len(acc.calls) > 0)
 		acc.sawFinish = true
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	neturl "net/url"
+	"sort"
 	"strings"
 	"time"
 )
@@ -60,7 +61,7 @@ type anImageSource struct {
 }
 
 type anMessage struct {
-	Role    string    `json:"role"` // "user" | "assistant"
+	Role    string    `json:"role"` // "user" | "assistant" | "system" (Quirks.AnthropicInlineSystem)
 	Content []anBlock `json:"content"`
 }
 
@@ -68,12 +69,14 @@ type anTool struct {
 	Name         string          `json:"name"`
 	Description  string          `json:"description,omitempty"`
 	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
+	Strict       bool            `json:"strict,omitempty"`
 	CacheControl *anCacheControl `json:"cache_control,omitempty"`
 }
 
 type anThinking struct {
-	Type         string `json:"type"` // "enabled" (budget) or "adaptive"
+	Type         string `json:"type"` // "enabled" (budget), "adaptive", or an anthropicOff* value
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
+	Display      string `json:"display,omitempty"`
 }
 
 type anOutputFormat struct {
@@ -111,11 +114,20 @@ const anthropicMinThinkingBudget = 1024
 // thinking ("" and "disabled" do not).
 func anthropicThinkingOn(level string) bool {
 	switch level {
-	case "enabled", "low", "medium", "high", "max":
+	case "enabled", "low", "medium", "high", "xhigh", "max":
 		return true
 	}
 	return false
 }
+
+// Wire values of thinking.type for Thinking "disabled". Omitting the field
+// is not "off" on models that think by default, so the first is sent until a
+// model rejects it (see learnThinkingOff).
+const (
+	anthropicOffDisabled     = "disabled"
+	anthropicOffBetweenTools = "between_tools" // Sonnet 5.5's replacement
+	anthropicOffOmit         = ""              // the model cannot turn thinking off
+)
 
 // anthropicAdaptiveMaxTokens is the max_tokens default under adaptive
 // thinking, leaving room for thinking plus the visible answer.
@@ -180,12 +192,13 @@ func maxInt(a, b int) int {
 // buildAnthropicRequest renders the canonical request in Anthropic format
 // with the native (default) quirks.
 func buildAnthropicRequest(req *ChatRequest, model string, stream bool) ([]byte, error) {
-	return buildAnthropicRequestQ(req, model, stream, Quirks{})
+	return buildAnthropicRequestQ(req, model, stream, Quirks{}, anthropicOffOmit)
 }
 
 // buildAnthropicRequestQ renders the request honouring provider quirks
-// (AnthropicToolJSON selects the forced-tool JSON emulation).
-func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirks) ([]byte, error) {
+// (AnthropicToolJSON selects the forced-tool JSON emulation). thinkingOff is
+// the thinking.type sent for Thinking "disabled".
+func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirks, thinkingOff string) ([]byte, error) {
 	out := anRequest{
 		Model:     model,
 		MaxTokens: req.MaxTokens,
@@ -244,6 +257,12 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 				out.MaxTokens = anthropicAdaptiveMaxTokens
 			}
 			out.Thinking = &anThinking{Type: "adaptive"}
+			if !q.AnthropicToolJSON {
+				// Recent models default to "omitted" (signed blocks with no
+				// text), which would leave ReasoningContent empty. Endpoints
+				// old enough to need the emulation predate the field.
+				out.Thinking.Display = "summarized"
+			}
 			if req.Thinking != "enabled" {
 				out.OutputConfig = &anOutputConfig{Effort: req.Thinking}
 			}
@@ -251,6 +270,9 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 		// Thinking rejects modified sampling; the provider default
 		// is the only accepted value.
 		out.Temperature, out.TopP, out.TopK = nil, nil, nil
+	}
+	if req.Thinking == "disabled" && thinkingOff != anthropicOffOmit {
+		out.Thinking = &anThinking{Type: thinkingOff}
 	}
 	if out.MaxTokens <= 0 {
 		out.MaxTokens = anthropicDefaultMaxTokens
@@ -264,6 +286,7 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: schema,
+			Strict:      t.Strict,
 		}
 		if t.Cache {
 			tool.CacheControl = &anCacheControl{Type: "ephemeral"}
@@ -280,7 +303,7 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 		}
 		out.OutputConfig.Format = &anOutputFormat{Type: "json_schema", Schema: schema}
 	}
-	if err := anthropicToolControls(req, &out, legacyThinking, out.Thinking != nil, q.AnthropicToolJSON); err != nil {
+	if err := anthropicToolControls(req, &out, legacyThinking, anthropicThinkingOn(req.Thinking), q.AnthropicToolJSON); err != nil {
 		return nil, err
 	}
 
@@ -303,9 +326,25 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 		m := req.Messages[i]
 		switch m.Role {
 		case RoleSystem:
-			if m.Content != "" {
-				out.System = append(out.System, anSysBlock{Type: "text", Text: m.Content})
+			if m.Content == "" {
+				break
 			}
+			if !q.AnthropicInlineSystem || len(out.Messages) == 0 {
+				out.System = append(out.System, anSysBlock{Type: "text", Text: m.Content})
+				break
+			}
+			// Merge the run of consecutive system messages.
+			var blocks []anBlock
+			for ; i < len(req.Messages) && req.Messages[i].Role == RoleSystem; i++ {
+				if c := req.Messages[i].Content; c != "" {
+					blocks = append(blocks, anBlock{Type: "text", Text: c})
+				}
+			}
+			if out.Messages[len(out.Messages)-1].Role != "user" || (i < len(req.Messages) && req.Messages[i].Role != RoleAssistant) {
+				return nil, &ConfigError{Msg: fmt.Sprintf("message %d: Anthropic accepts a mid-conversation system message only after a user turn, and either last or before an assistant turn", i-1)}
+			}
+			i-- // outer loop increment
+			appendMsg("system", blocks)
 		case RoleUser:
 			blocks := make([]anBlock, 0, maxInt(1, len(m.Parts)))
 			if len(m.Parts) == 0 {
@@ -335,20 +374,34 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 				// tool loops are otherwise rejected mid-conversation.
 				blocks = append(blocks, anBlock{Type: "thinking", Thinking: strPtr(m.ReasoningContent), Signature: m.ThinkingSignature})
 			}
-			if m.Content != "" {
-				blocks = append(blocks, anBlock{Type: "text", Text: m.Content})
-			}
-			for _, tc := range m.ToolCalls {
-				in := json.RawMessage(tc.Arguments)
-				if len(in) == 0 {
-					in = json.RawMessage("{}")
+			calls := make([]anBlock, len(m.ToolCalls))
+			for j, tc := range m.ToolCalls {
+				in, err := toolArgsInput(tc, i, j)
+				if err != nil {
+					return nil, err
 				}
-				blocks = append(blocks, anBlock{
-					Type:  "tool_use",
-					ID:    tc.ID,
-					Name:  tc.Name,
-					Input: in,
-				})
+				calls[j] = anBlock{Type: "tool_use", ID: tc.ID, Name: tc.Name, Input: in}
+			}
+			if ordered := m.orderedBlocks(); ordered != nil {
+				thinking := blocks
+				blocks = make([]anBlock, 0, len(ordered))
+				for _, b := range ordered {
+					switch b.kind {
+					case BlockThinking:
+						blocks = append(blocks, thinking[b.index])
+					case BlockToolCall:
+						blocks = append(blocks, calls[b.index])
+					default:
+						if !blankText(b.text) {
+							blocks = append(blocks, anBlock{Type: "text", Text: b.text})
+						}
+					}
+				}
+			} else {
+				if !blankText(m.Content) {
+					blocks = append(blocks, anBlock{Type: "text", Text: m.Content})
+				}
+				blocks = append(blocks, calls...)
 			}
 			if len(blocks) == 0 {
 				dropped = true
@@ -374,6 +427,20 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 	}
 
 	return json.Marshal(out)
+}
+
+// toolArgsInput is a replayed call's arguments as raw JSON. Marshaling
+// invalid JSON would fail with an error that names neither the message nor
+// the call.
+func toolArgsInput(tc ToolCall, msg, call int) (json.RawMessage, error) {
+	if strings.TrimSpace(tc.Arguments) == "" {
+		return json.RawMessage("{}"), nil
+	}
+	in := json.RawMessage(tc.Arguments)
+	if !json.Valid(in) {
+		return nil, &ConfigError{Msg: fmt.Sprintf("message %d tool call %d (%s): Arguments is not valid JSON", msg, call, tc.Name)}
+	}
+	return in, nil
 }
 
 // ── response ─────────────────────────────────────────────────────────────
@@ -463,17 +530,20 @@ func parseAnthropicResponse(body []byte) (*ChatResult, error) {
 	if len(r.Content) == 0 && r.StopReason == "" {
 		return nil, fmt.Errorf("llm: response has no content blocks")
 	}
-	res := &ChatResult{FinishReason: mapAnthropicStopReason(r.StopReason), Meta: ResponseMeta{ID: r.ID, Model: r.Model}}
+	res := &ChatResult{FinishReason: mapAnthropicStopReason(r.StopReason), Meta: ResponseMeta{ID: r.ID, Model: r.Model, StopReason: r.StopReason}}
 	if r.StopReason == "refusal" {
 		res.Refusal = r.StopDetails.Explanation
 	}
 	var content, thinking []string
+	var layout []BlockRef
 	for _, b := range r.Content {
 		switch b.Type {
 		case "text":
 			content = append(content, b.Text)
+			layout = append(layout, BlockRef{Kind: BlockText, Len: len(b.Text)})
 		case "thinking":
 			thinking = append(thinking, b.Thinking)
+			layout = append(layout, BlockRef{Kind: BlockThinking})
 			res.ThinkingBlocks = append(res.ThinkingBlocks, ThinkingBlock{Text: b.Thinking, Signature: b.Signature})
 			if b.Signature != "" {
 				// Legacy single-signature field: the last block's.
@@ -483,12 +553,15 @@ func parseAnthropicResponse(body []byte) (*ChatResult, error) {
 			// Opaque, encrypted reasoning: never surfaced as text, but it
 			// must be replayed verbatim for tool loops to stay valid.
 			res.ThinkingBlocks = append(res.ThinkingBlocks, ThinkingBlock{Redacted: b.Data})
+			layout = append(layout, BlockRef{Kind: BlockThinking})
 		case "tool_use":
 			res.ToolCalls = append(res.ToolCalls, ToolCall{ID: b.ID, Name: b.Name, Arguments: toolArgsJSON(b.Input)})
+			layout = append(layout, BlockRef{Kind: BlockToolCall})
 		}
 	}
 	res.Content = strings.Join(content, "")
 	res.ReasoningContent = strings.Join(thinking, "")
+	res.Layout = finishLayout(layout, anthropicOrder)
 	res.Usage = usageFromAnthropic(r.Usage)
 	return res, nil
 }
@@ -530,6 +603,7 @@ func mapAnthropicStreamEvent(data []byte, acc *streamAccum) ([]Delta, bool, erro
 	if err := json.Unmarshal(data, &ev); err != nil {
 		return nil, false, fmt.Errorf("llm: parse stream event: %w", err)
 	}
+	acc.layoutOrder = anthropicOrder
 	var deltas []Delta
 	switch ev.Type {
 	case "message_start":
@@ -559,7 +633,7 @@ func mapAnthropicStreamEvent(data []byte, acc *streamAccum) ([]Delta, bool, erro
 	case "content_block_delta":
 		switch ev.Delta.Type {
 		case "text_delta":
-			acc.content.WriteString(ev.Delta.Text)
+			acc.addText(ev.Index, ev.Delta.Text)
 			deltas = append(deltas, Delta{Kind: DeltaContent, Text: ev.Delta.Text})
 		case "thinking_delta":
 			acc.reasoning.WriteString(ev.Delta.Thinking)
@@ -569,8 +643,8 @@ func mapAnthropicStreamEvent(data []byte, acc *streamAccum) ([]Delta, bool, erro
 			// Signatures belong to their own block; concatenating them
 			// across blocks would produce an invalid signature.
 			b := acc.block(ev.Index)
-			b.sig += ev.Delta.Signature
-			acc.thinkingSignature = b.sig
+			b.sig.WriteString(ev.Delta.Signature)
+			acc.signedBlock = b
 		case "input_json_delta":
 			if acc.jsonTool != "" && ev.Index == acc.jsonBlock {
 				acc.content.WriteString(ev.Delta.PartialJSON)
@@ -594,6 +668,7 @@ func mapAnthropicStreamEvent(data []byte, acc *streamAccum) ([]Delta, bool, erro
 			deltas = append(deltas, Delta{Kind: DeltaRefusal, Text: ev.Delta.StopDetails.Explanation})
 		}
 		if ev.Delta.StopReason != "" {
+			acc.stopReason = ev.Delta.StopReason
 			acc.finishReason = mapAnthropicStopReason(ev.Delta.StopReason)
 			acc.sawFinish = true
 			if acc.jsonBlock >= 0 && acc.finishReason == FinishToolCalls && len(acc.calls) == 0 {
@@ -637,9 +712,42 @@ func mapAnthropicStreamEvent(data []byte, acc *streamAccum) ([]Delta, bool, erro
 // ── model discovery ──────────────────────────────────────────────────────
 
 type anModelEntry struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name"`
-	CreatedAt   string `json:"created_at"`
+	ID             string          `json:"id"`
+	DisplayName    string          `json:"display_name"`
+	CreatedAt      string          `json:"created_at"`
+	MaxInputTokens oaInt           `json:"max_input_tokens"`
+	MaxTokens      oaInt           `json:"max_tokens"`
+	Capabilities   json.RawMessage `json:"capabilities"`
+}
+
+// anthropicCapabilities flattens the nested capability object into sorted
+// dotted names of what the provider reports as supported
+// ({"thinking":{"supported":true,"types":{"adaptive":{"supported":true}}}}
+// → "thinking", "thinking.types.adaptive"). Other shapes yield nothing.
+func anthropicCapabilities(raw json.RawMessage) []string {
+	var tree map[string]any
+	if json.Unmarshal(raw, &tree) != nil {
+		return nil
+	}
+	var out []string
+	var walk func(prefix string, node map[string]any, depth int)
+	walk = func(prefix string, node map[string]any, depth int) {
+		for k, v := range node {
+			child, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			if child["supported"] == true {
+				out = append(out, prefix+k)
+			}
+			if depth > 0 {
+				walk(prefix+k+".", child, depth-1)
+			}
+		}
+	}
+	walk("", tree, 3)
+	sort.Strings(out)
+	return out
 }
 
 type anModelsPage struct {
@@ -666,7 +774,11 @@ func listModelsAnthropic(ctx context.Context, pc *providerClient) ([]Model, erro
 			return nil, terminal(fmt.Errorf("llm: parse models response: %w", err))
 		}
 		for _, m := range p.Data {
-			mm := Model{ID: m.ID, DisplayName: m.DisplayName}
+			mm := Model{
+				ID: m.ID, DisplayName: m.DisplayName,
+				ContextWindow: int(m.MaxInputTokens), MaxOutputTokens: int(m.MaxTokens),
+				Capabilities: anthropicCapabilities(m.Capabilities),
+			}
 			if t, err := time.Parse(time.RFC3339, m.CreatedAt); err == nil {
 				mm.CreatedAt = t
 			}

@@ -141,8 +141,13 @@ type Message struct {
 	// ThinkingSignature on Anthropic and Responses requests.
 	ThinkingBlocks []ThinkingBlock
 	ToolCalls      []ToolCall
-	ToolCallID     string
-	ToolName       string
+	// Layout replays an assistant turn's blocks in the order the provider
+	// produced them (Anthropic, OpenAI Responses). Copy it from
+	// ChatResult.Layout, as AssistantMessage does. It is ignored when it no
+	// longer matches Content, ThinkingBlocks and ToolCalls.
+	Layout     []BlockRef
+	ToolCallID string
+	ToolName   string
 	// IsError marks a RoleTool result as a failed tool execution (Anthropic
 	// tool_result is_error; Gemini functionResponse {"error": …}). OpenAI
 	// formats have no flag: describe the failure in Content.
@@ -173,6 +178,10 @@ type ToolDef struct {
 	Name        string
 	Description string
 	Parameters  json.RawMessage
+	// Strict asks the provider to hold the arguments to Parameters (OpenAI
+	// chat and Responses, Anthropic). It restricts the accepted JSON Schema
+	// subset; Gemini ignores it.
+	Strict bool
 	// Cache marks this tool for Anthropic prompt caching. Set it on the
 	// last tool so the catalog is a stable prefix independent of later
 	// system rows. OpenAI-format serializers ignore it.
@@ -259,7 +268,8 @@ type ResponseFormat struct {
 
 // ChatRequest is the canonical request. Model is filled from the ChatClient
 // when empty. Thinking accepts "", "enabled", "disabled", "low", "medium",
-// "high", "max" and is translated per provider format. Temperature and TopP:
+// "high", "xhigh", "max" and is translated per provider format ("xhigh" is
+// recent: older models reject it). Temperature and TopP:
 // 0 means use the provider default (field omitted); use a negative value to
 // explicitly send 0. Stop maps to each provider's stop-sequence field (the
 // OpenAI Responses API has none, so it is not sent on requests diverted
@@ -321,8 +331,13 @@ type ChatResult struct {
 	// (Anthropic thinking/redacted_thinking, Responses reasoning items).
 	ThinkingBlocks []ThinkingBlock
 	ToolCalls      []ToolCall
-	FinishReason   string
-	Usage          Usage
+	// Layout is the order of the turn's text, thinking and tool-call blocks
+	// (Anthropic, OpenAI Responses). It is nil when the format's default
+	// order already matches. Carry it on the replayed assistant Message:
+	// recent Claude models reject a turn whose thinking blocks moved.
+	Layout       []BlockRef
+	FinishReason string
+	Usage        Usage
 	// Refusal is the provider's refusal text when it signals one; empty
 	// otherwise. Content is never altered.
 	Refusal string
@@ -368,8 +383,8 @@ type Model struct {
 
 // AssistantMessage returns the assistant turn to append to the conversation
 // before the next request. It carries every replay field (reasoning,
-// signatures, thinking blocks, tool calls) so tool loops stay valid on
-// every format. Slices are copied.
+// signatures, thinking blocks, tool calls, block order) so tool loops stay
+// valid on every format. Slices are copied.
 func (r *ChatResult) AssistantMessage() Message {
 	m := Message{Role: RoleAssistant}
 	if r == nil {
@@ -383,6 +398,9 @@ func (r *ChatResult) AssistantMessage() Message {
 	}
 	if len(r.ToolCalls) > 0 {
 		m.ToolCalls = append([]ToolCall(nil), r.ToolCalls...)
+	}
+	if len(r.Layout) > 0 {
+		m.Layout = append([]BlockRef(nil), r.Layout...)
 	}
 	return m
 }

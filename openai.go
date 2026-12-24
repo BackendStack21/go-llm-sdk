@@ -100,6 +100,7 @@ type oaToolFn struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Strict      bool            `json:"strict,omitempty"`
 }
 
 type oaStreamOptions struct {
@@ -234,7 +235,7 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 	out.Messages = msgs
 
 	for _, t := range req.Tools {
-		fn, _ := json.Marshal(oaToolFn{Name: t.Name, Description: t.Description, Parameters: t.Parameters})
+		fn, _ := json.Marshal(oaToolFn{Name: t.Name, Description: t.Description, Parameters: t.Parameters, Strict: t.Strict})
 		out.Tools = append(out.Tools, oaToolDef{Type: "function", Function: fn})
 	}
 
@@ -276,13 +277,14 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 			} else {
 				out.Thinking = &oaThinking{Type: "disabled"}
 			}
-		case "low", "medium", "high", "max":
+		case "low", "medium", "high", "xhigh", "max":
 			out.Thinking = &oaThinking{Type: "enabled"}
 			if q.ReasoningEffort {
-				// GLM has no "medium" effort level; odek's medium maps to high.
-				if req.Thinking == "medium" {
+				// GLM has neither "medium" nor "xhigh"; both map to high.
+				switch req.Thinking {
+				case "medium", "xhigh":
 					out.ReasoningEffort = "high"
-				} else {
+				default:
 					out.ReasoningEffort = req.Thinking
 				}
 			}
@@ -291,11 +293,12 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 		switch req.Thinking {
 		case "enabled":
 			out.ReasoningEffort = "medium"
-		case "low", "medium", "high":
+		case "low", "medium", "high", "xhigh":
 			out.ReasoningEffort = req.Thinking
 		case "max":
-			// "max" is the canonical highest level. OpenAI's portable
-			// reasoning_effort vocabulary tops out at "high".
+			// "max" means "as much as this format portably takes": "high" is
+			// the top level every reasoning model accepts. "xhigh" is an
+			// explicit request for the newer level and goes out as is.
 			out.ReasoningEffort = "high"
 		case "disabled":
 			// GPT-5.6 defaults to medium when the field is omitted, which
@@ -720,7 +723,7 @@ func parseOpenAIResponse(body []byte) (*ChatResult, error) {
 		ReasoningContent: foldReasoning(string(ch.Message.ReasoningContent), string(ch.Message.Reasoning), ch.Message.ReasoningDetails, ch.Message.Content.Reasoning),
 		FinishReason:     mapOpenAIFinishReason(ch.FinishReason),
 		Refusal:          string(ch.Message.Refusal),
-		Meta:             ResponseMeta{ID: r.ID, Model: r.Model},
+		Meta:             ResponseMeta{ID: r.ID, Model: r.Model, StopReason: ch.FinishReason},
 	}
 	for _, tc := range ch.Message.ToolCalls {
 		args := string(tc.Function.Arguments)
@@ -819,6 +822,7 @@ func mapOpenAIStreamEvent(data []byte, acc *streamAccum) (deltas []Delta, done b
 			deltas = append(deltas, Delta{Kind: DeltaToolArgs, Text: args, ToolIndex: call.pos, ToolID: call.id, ToolName: call.name})
 		}
 		if ch.FinishReason != "" {
+			acc.stopReason = ch.FinishReason
 			acc.finishReason = mapOpenAIFinishReason(ch.FinishReason)
 			if acc.finishReason == FinishStop && len(acc.calls) > 0 {
 				acc.finishReason = FinishToolCalls

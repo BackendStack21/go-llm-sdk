@@ -120,7 +120,7 @@ llm.WithProvider("azure", llm.WithFormat(llm.FormatOpenAI), llm.WithBaseURL(azur
 	llm.WithHeaders(map[string]string{"Authorization": "", "api-key": key}))
 ```
 
-Redirects to another host, and https-to-http scheme downgrades on the same host, are never followed (the redirect response surfaces as an `*APIError`): Go strips only `Authorization` across hosts, so `x-api-key`, `x-goog-api-key` and custom headers would otherwise leak to the target. `Provider` and `ProviderConfig` redact the key and header values under every `fmt` verb (`%v`, `%+v`, `%#v`).
+Redirects to another host, and https-to-http scheme downgrades on the same host, are never followed (the redirect response surfaces as an `*APIError`): Go strips only `Authorization` across hosts, so `x-api-key`, `x-goog-api-key` and custom headers would otherwise leak to the target. `Provider` and `ProviderConfig` redact the key, header values and any `user:password@` in the base URL under every `fmt` verb (`%v`, `%+v`, `%#v`).
 
 For request/response observability (logging, metrics, tracing), wrap the transport: `llm.WithTransport(myRoundTripper)` sees every HTTP exchange the SDK makes.
 
@@ -187,8 +187,8 @@ type ChatRequest struct {
 	Model          string         // optional; ChatClient's model wins when both set
 	Messages       []Message      // RoleUser | RoleAssistant | RoleSystem | RoleTool; Message.Cache → Anthropic cache_control on the user message's first block
 	System         []SystemBlock  // {Text, Cache} — Cache marks Anthropic prompt-cache blocks
-	Tools          []ToolDef      // {Name, Description, Parameters json.RawMessage}
-	Thinking       string         // "", "enabled", "disabled", "low", "medium", "high", "max"
+	Tools          []ToolDef      // {Name, Description, Parameters json.RawMessage, Strict bool}
+	Thinking       string         // "", "enabled", "disabled", "low", "medium", "high", "xhigh", "max"
 	ThinkingBudget int            // explicit token budget where the provider supports it
 	MaxTokens      int            // routed to max_completion_tokens on o-series/gpt-5
 	Temperature    float64        // 0 = provider default; negative = explicit 0
@@ -207,9 +207,10 @@ type ChatResult struct {
 	ThinkingSignature string          // last signature (Anthropic / Responses / Gemini text part)
 	ThinkingBlocks    []ThinkingBlock // every signed reasoning segment, in order (Anthropic, Responses)
 	ToolCalls         []ToolCall      // {ID, Name, Arguments, Signature (Gemini thoughtSignature)}
+	Layout            []BlockRef      // block order of the turn; nil when the default order already matches
 	FinishReason      string          // stop | length | tool_calls | content_filter | ""
 	Refusal           string          // provider refusal text ("" when none); Content is never altered
-	Meta              llm.ResponseMeta // provider-reported id/model/request id/rate-limit headroom (zero when unreported)
+	Meta              llm.ResponseMeta // provider-reported id/model/stop reason/request id/rate-limit headroom (zero when unreported)
 	Usage             Usage           // see "Usage" below
 }
 ```
@@ -222,7 +223,13 @@ Finish reasons are canonical: anything a provider reports outside that vocabular
 
 Signatures (`ThinkingSignature`, `ThinkingBlocks`, `ToolCall.Signature`) are provider-specific: replay them only to the provider that produced them — never carry a conversation's signed turns across providers.
 
-`res.AssistantMessage()` returns the assistant turn to append before the next request, carrying every replay field (content, reasoning, signatures, thinking blocks, tool calls) — use it instead of copying fields by hand.
+`res.AssistantMessage()` returns the assistant turn to append before the next request, carrying every replay field (content, reasoning, signatures, thinking blocks, tool calls, block order) — use it instead of copying fields by hand.
+
+`Layout` records how text, thinking and tool calls were interleaved, which the flattened fields cannot express. The Anthropic and Responses builders replay a turn in that order; without it (or when you edited `Content`, `ThinkingBlocks` or `ToolCalls`, so it no longer fits) they use the format's default order. It matters: recent Claude models (Opus 5.6, Sonnet 5.6, Fable 5.2, …) answer 400 when a thinking block moved relative to its neighbours, and OpenAI asks for each message's `phase` back. If you persist conversations, persist `Layout` too.
+
+`FinishReason` is canonical and `""` for a reason without an equivalent. The provider's own value is in `Meta.StopReason` (`pause_turn`, `schema_enforcement_failed`, `MALFORMED_FUNCTION_CALL`, …; on Responses the incomplete reason, else the status). Run tool calls only on `FinishToolCalls`, as `RunTools` does.
+
+`ToolDef.Strict` asks the provider to hold arguments to the schema (OpenAI chat and Responses, Anthropic; Gemini ignores it). Gemini 3 call ids are kept in `ToolCall.ID` and echoed back; models that report none get a synthesized `call_<n>`, which is never sent.
 
 ### Usage
 
@@ -320,13 +327,13 @@ On Gemini, a tool result's `ToolName` may be omitted — the SDK recovers the fu
 ## Extended thinking
 
 - **OpenAI GPT-5.6+** — function tools plus reasoning cannot ride Chat Completions (`reasoning_effort` 400s). Those calls go to `POST /v1/responses` with `reasoning.effort` and `reasoning.summary=auto`; summaries land in `ReasoningContent`, every reasoning item lands in `ThinkingBlocks` (encrypted content as `Signature`) and is replayed in order; the legacy `ThinkingSignature` carries the last one. `Thinking: disabled` stays on Chat Completions with `reasoning_effort: none`. Other OpenAI models keep `reasoning_effort` on Chat Completions.
-- **Anthropic** — every `thinking` and `redacted_thinking` block is parsed in both buffered and streaming modes into `ChatResult.ThinkingBlocks`, each with its own signature (redacted blocks keep their opaque `data`). For tool loops, replay them via `Message.ThinkingBlocks` (or `res.AssistantMessage()`): the SDK re-serializes them first, in order, as Anthropic's API requires. The legacy single pair (`ReasoningContent` + `ThinkingSignature`) still works for one-block turns. Unsigned thinking replay is rejected locally with `ConfigError`. Thinking presets use **adaptive thinking**: `thinking: {type: adaptive}` plus `output_config.effort` set to `low`/`medium`/`high`/`max` (`enabled` sends adaptive with no effort), never `budget_tokens`. Unset `MaxTokens` defaults to 16384 under adaptive thinking (an explicit value is sent as-is). A positive `ThinkingBudget` is the escape hatch for models that need the legacy form (e.g. Haiku 4.5 and older): `thinking: {type: enabled, budget_tokens: N}` (N >= 1024), `max_tokens` above N (unset → N + 8192; an impossible budget is a `ConfigError`), and forced tool use is rejected. With thinking on, `temperature` / `top_p` are omitted. `Extra["output_config"]` replaces the SDK-generated object, effort and JSON format included (shallow merge).
+- **Anthropic** — every `thinking` and `redacted_thinking` block is parsed in both buffered and streaming modes into `ChatResult.ThinkingBlocks`, each with its own signature (redacted blocks keep their opaque `data`). For tool loops, replay them via `Message.ThinkingBlocks` (or `res.AssistantMessage()`): the SDK re-serializes every block where the model put it (`Layout`), or thinking first when there is no layout. The legacy single pair (`ReasoningContent` + `ThinkingSignature`) still works for one-block turns. Unsigned thinking replay is rejected locally with `ConfigError`. Thinking presets use **adaptive thinking**: `thinking: {type: adaptive}` plus `output_config.effort` set to `low`/`medium`/`high`/`xhigh`/`max` (`enabled` sends adaptive with no effort), never `budget_tokens`. `display: summarized` is sent with it, because recent models otherwise return signed blocks with no text and `ReasoningContent` stays empty (not under `Quirks.AnthropicToolJSON`). `Thinking: disabled` sends `{type: disabled}` — omitting the field leaves thinking **on** for models that think by default — and falls back per model when that is rejected (see Learn-once fallbacks); models that always think keep thinking, so lower the effort instead. Unset `MaxTokens` defaults to 16384 under adaptive thinking (an explicit value is sent as-is). A positive `ThinkingBudget` is the escape hatch for models that need the legacy form (e.g. Haiku 4.5 and older): `thinking: {type: enabled, budget_tokens: N}` (N >= 1024), `max_tokens` above N (unset → N + 8192; an impossible budget is a `ConfigError`), and forced tool use is rejected. With thinking on, `temperature` / `top_p` are omitted. `Extra["output_config"]` replaces the SDK-generated object, effort and JSON format included (shallow merge). In-band `RoleSystem` messages join the top-level `system` field, which changes the prompt prefix mid-conversation: it misses the cache and, on models that bind thinking to the prefix, invalidates signed thinking. `Quirks.AnthropicInlineSystem` sends them in place instead (Opus 4.8 and newer, except Sonnet 5; the message must follow a user turn and be last or precede an assistant turn, else a `ConfigError`). The SDK speaks API version `2023-06-01`; the newer `2026-10-21` only removes request features (any `temperature`/`top_p`/`top_k` is a 400), and `Quirks.AnthropicVersion` selects it.
 - **DeepSeek** — reasoning streams as `DeltaReasoning` fragments and lands in `ReasoningContent`. Assistant-turn replay echoes it as `reasoning_content`, which DeepSeek requires for tool loops. On a chat-completions request that carries tools, the key is echoed for **every** assistant turn, even where the provider returned no reasoning for that turn (empty value instead of a dropped key) — including turns that made no tool call themselves: DeepSeek documents that a tool-bearing request whose assistant turns omit `reasoning_content` returns 400 for *every* later request in the loop, so one elided turn would otherwise poison the rest of the session. Whether DeepSeek accepts a present-but-empty value is measured against the live API by `TestE2EDeepSeekEmptyReasoningEcho` (tag-gated), not assumed by the suite.
 - **zai / GLM** — same reasoning field shape and `DeltaReasoning` streaming; GLM maps thinking `medium` → `reasoning_effort` `high` (no medium level) and `max` → `max`. GLM does **not** get the empty echo: no z.ai documentation confirms the same replay requirement, so `Quirks.EchoReasoningWithTools` is off and `zai` bodies are byte-identical to the pre-fix shape. A custom provider registered under its own id inherits **no** quirks — set `WithQuirks` explicitly if it needs the echo.
 - **Gemini** — a prompt blocked by safety (`promptFeedback.blockReason`, no candidates) completes with `content_filter` instead of erroring. `thought: true` parts map to reasoning deltas; `thinkingConfig` is derived from `Thinking` / `ThinkingBudget`. `thoughtSignature`s are captured per function call (`ToolCall.Signature`) and on text parts (`ThinkingSignature`) and replayed on the same parts — Gemini 3 rejects a function-call turn whose signature is missing.
 - **OpenAI-format gateways (OpenRouter, LiteLLM, vLLM)** — responses are accepted in every documented reasoning shape: `reasoning_content` (LiteLLM standardized), the `reasoning` string alias (OpenRouter), and the typed `reasoning_details` array (OpenRouter; `reasoning.text`/`reasoning.summary` fold in order, `reasoning.encrypted` entries are skipped). Precedence: `reasoning_content`, then `reasoning`, then the `reasoning_details` fold, then typed `thinking` chunks. Response shapes are parsed tolerantly, because a shape quirk must never discard a generation that was already produced and billed: `content` may be a string or an array of typed chunks (Mistral: `text` chunks become `Content`, `thinking` chunks become reasoning), tool-call `arguments` may be a JSON string or the object itself (any other non-null value is surfaced as its JSON text for your handler to reject, never replaced by `{}`), usage counts may be integers, floats or numeric strings (a malformed usage object reads as zero), and a non-object `error` value never fails a response that carries a completion. Gateways that require an explicit opt-in get it via `Quirks.IncludeReasoning`, which sends the OpenRouter-documented legacy `include_reasoning: true` (equivalent to the canonical `reasoning: {}`) next to `reasoning_effort`. The flag is off by default — strict OpenAI-format endpoints reject unknown parameters.
 
-`ThinkingBudget`, when positive, overrides the selected non-disabled thinking preset (Anthropic switches to the legacy `budget_tokens` form, 1024-token minimum). Canonical `max` selects the highest portable preset: OpenAI `high`, Gemini 24576, Anthropic effort `max`; GLM retains its native `max`.
+`ThinkingBudget`, when positive, overrides the selected non-disabled thinking preset (Anthropic switches to the legacy `budget_tokens` form, 1024-token minimum). Canonical `max` selects the highest portable preset: OpenAI Chat Completions `high`, Responses `max`, Gemini 24576, Anthropic effort `max`; GLM retains its native `max`. `xhigh` is sent as is to OpenAI and Anthropic (older models reject it); GLM gets `high`, Gemini 24576.
 
 ## Learn-once fallbacks
 
@@ -338,13 +345,14 @@ When a provider rejects a request pattern, the SDK learns the constraint **once 
 | Names `/v1/responses` as the tools+reasoning path | retry on `POST /responses` (keeps reasoning on) |
 | Rejects `reasoning_effort` + tools (legacy) | pin `reasoning_effort: "none"` |
 | Rejects streaming itself | downgrade to buffered calls permanently |
+| Anthropic model rejects `thinking.type: disabled` | send the replacement the error names (`between_tools`), else omit the field — learned **per model** |
 | Answers a streamed request with a non-SSE body | consume that JSON response directly, then use buffered calls permanently (no duplicate generation) |
 
-Every engagement is observable: `WithLearnObserver(func(LearnEvent))` registers a per-SDK callback (taking precedence over the process-wide `SetLearnObserver`) fired once per engaged fallback, with the kind (`buffered`, `responses`, `none_effort`, `drop_stream_options`), provider id, triggering HTTP status, and the provider's error message. Nil (default) disables observation. The callback runs on the request goroutine — keep it fast and never call back into the SDK from it.
+Every engagement is observable: `WithLearnObserver(func(LearnEvent))` registers a per-SDK callback (taking precedence over the process-wide `SetLearnObserver`) fired once per engaged fallback, with the kind (`buffered`, `responses`, `none_effort`, `drop_stream_options`, `thinking_off`), provider id, triggering HTTP status, and the provider's error message. Nil (default) disables observation. The callback runs on the request goroutine — keep it fast and never call back into the SDK from it.
 
 ## Retry policy
 
-8 attempts, exponential backoff capped at 30s with ±20% jitter (both configurable per SDK with `WithRetryPolicy(llm.RetryPolicy{MaxAttempts, MaxBackoff})`; `MaxAttempts: 1` disables retries), `Retry-After` (seconds or HTTP-date) honored and capped at 120s, context cancellation honored between and during attempts. Retryable statuses include 408/429/5xx plus Cloudflare 520–524 and Anthropic 529. Persistent 429s surface as `*llm.RateLimitError{Attempts, RetryAfter}` — including when the retry sleep is cut short by a deadline, so the caller never loses the retry signal. When a backoff or `Retry-After` wait would outlive the context deadline, the SDK does not sleep: it returns the last `*APIError` / transport error immediately, also matching `context.DeadlineExceeded` under `errors.Is`. Oversized response bodies (50MB; 8MB for model lists) are terminal and never retried. A TLS certificate that fails verification (unknown authority, wrong host, expired) is terminal too — the first attempt's error is returned as is, matching `*tls.CertificateVerificationError` under `errors.As` — while DNS, dial, reset and timeout failures stay retryable. A 429 whose body is billing exhaustion (`insufficient_quota`, `exceeded your current quota`, `insufficient balance`, `no resource package`) is not retryable and fails on the first attempt. `RateLimitError` unwraps to `*APIError` for `errors.As` access to `Status`/`Retryable`.
+8 attempts, exponential backoff capped at 30s with ±20% jitter (both configurable per SDK with `WithRetryPolicy(llm.RetryPolicy{MaxAttempts, MaxBackoff})`; `MaxAttempts: 1` disables retries), `Retry-After-Ms` or `Retry-After` (seconds, fractions included, or HTTP-date) honored and capped at 120s, context cancellation honored between and during attempts. Retryable statuses include 408/429/5xx plus Cloudflare 520–524 and Anthropic 529; an `x-should-retry: true|false` response header overrides the status (`true` is ignored on 400 and on exhausted billing). Persistent 429s surface as `*llm.RateLimitError{Attempts, RetryAfter}` — including when the retry sleep is cut short by a deadline, so the caller never loses the retry signal. When a backoff or `Retry-After` wait would outlive the context deadline, the SDK does not sleep: it returns the last `*APIError` / transport error immediately, also matching `context.DeadlineExceeded` under `errors.Is`. Oversized responses (50MB; 8MB for model lists; 256MB of events per stream) are terminal and never retried. A TLS certificate that fails verification (unknown authority, wrong host, expired) is terminal too — the first attempt's error is returned as is, matching `*tls.CertificateVerificationError` under `errors.As` — while DNS, dial, reset and timeout failures stay retryable. A 429 whose body is billing exhaustion (`insufficient_quota`, `exceeded your current quota`, `insufficient balance`, `no resource package`, Anthropic `enforced_spend_limit_reached`) is not retryable and fails on the first attempt. `RateLimitError` unwraps to `*APIError` for `errors.As` access to `Status`/`Retryable`.
 
 ## Timeouts & cancellation
 
@@ -352,7 +360,7 @@ Every engagement is observable: `WithLearnObserver(func(LearnEvent))` registers 
 - The request timeout (`WithRequestTimeout`, per-client `SetRequestTimeout` — race-safe, swap is atomic) is the wall-clock budget of the **whole call, retries included**, for buffered chat, streaming, speech, transcription and embeddings alike — a failing provider can never hold a caller for timeout × attempts.
 - Streaming: per-attempt SSE reads are additionally bounded by the idle watchdog.
 - Every wait (backoff, Retry-After, stream reads) selects on the caller's context — cancellation propagates everywhere, and a cancelled call never misreports as "retry exhausted".
-- Response bodies are capped (50 MB chat, 8 MB listings, 4 MiB per SSE event, on one line or several) as an OOM bound.
+- Response bodies are capped (50 MB chat, 8 MB listings, 4 MiB per SSE event, on one line or several, 256 MiB of events per stream) as an OOM bound. A stream past its cap returns the partial result with an error.
 
 ## Error handling
 
@@ -371,7 +379,7 @@ case errors.Is(err, context.DeadlineExceeded): // wall-clock budget spent
 }
 ```
 
-API keys never appear in any error text. Provider error bodies are parsed per format (nested OpenAI envelope, Anthropic `error.type/message`, Gemini `error.status/message`) with a 512-byte raw-body fallback.
+API keys never appear in any error text: when a provider or gateway echoes the key — or the value of a credential-like custom header (name containing `auth`, `key`, `token`, `secret`, `cookie` or `password`) — it is masked as `[redacted]`, in errors, observer events and error envelopes inside 2xx bodies (values shorter than 8 characters are not masked). A key or header value that cannot be sent (control characters, typically a trailing newline from a file) fails at once with a `ConfigError` naming the header. Provider error bodies are parsed per format (nested OpenAI envelope, Anthropic `error.type/message`, Gemini `error.status/message`) with a 512-byte raw-body fallback.
 
 ## Text-to-speech
 
@@ -439,7 +447,7 @@ Vectors come back in input order (the SDK sorts by the provider's `index` — or
 
 ## Model discovery
 
-`ListModels` hits each provider's models endpoint (Anthropic paginates with `after_id`, Gemini with `pageToken`), caches per SDK for 5 minutes (`WithModelCacheTTL(0)` disables, `ForceRefresh()` bypasses), and retries transient failures through the shared ladder: 3 attempts unless `WithRetryPolicy` sets `MaxAttempts`, honoring `Retry-After`, under a whole-call budget of 30s unless `WithRequestTimeout` is set (a malformed body is not retried). OpenAI-format listings accept `{data:[…]}`, `{models:[…]}` or a bare array (Together AI). Anthropic `has_more` without a `last_id` is an error, never a partial list. Results are deep-copied on every read (mutating `Capabilities` cannot corrupt the cache) and an empty successful listing is cached like any other. Concurrent cache misses share one upstream fetch. A listing longer than 100 pages returns `ErrModelListTruncated` — never a silently truncated list. Fields the provider does not report stay zero — the SDK never guesses.
+`ListModels` hits each provider's models endpoint (Anthropic paginates with `after_id`, Gemini with `pageToken`), caches per SDK for 5 minutes (`WithModelCacheTTL(0)` disables, `ForceRefresh()` bypasses), and retries transient failures through the shared ladder: 3 attempts unless `WithRetryPolicy` sets `MaxAttempts`, honoring `Retry-After`, under a whole-call budget of 30s unless `WithRequestTimeout` is set (a malformed body is not retried). OpenAI-format listings accept `{data:[…]}`, `{models:[…]}` or a bare array (Together AI). Anthropic `has_more` without a `last_id` is an error, never a partial list. Results are deep-copied on every read (mutating `Capabilities` cannot corrupt the cache) and an empty successful listing is cached like any other. Concurrent cache misses share one upstream fetch. A listing longer than 100 pages returns `ErrModelListTruncated` — never a silently truncated list. Anthropic listings carry `ContextWindow` (`max_input_tokens`), `MaxOutputTokens` and `Capabilities`, the supported entries as dotted names (`thinking.types.adaptive`, `effort.max`). Fields the provider does not report stay zero — the SDK never guesses.
 
 ## Testing
 
@@ -462,6 +470,25 @@ Coverage sits at **98.6%** of statements (unit suite, no e2e), including the str
 ## Repo guidance
 
 See [AGENTS.md](AGENTS.md) for the architecture map, invariants, testing conventions, and the odek migration path.
+
+## Upgrading to the next release (from v1.1.1)
+
+New API only: `ChatResult.Layout` / `Message.Layout` (`BlockRef`, `BlockKind`), `ToolDef.Strict`, `ResponseMeta.StopReason`, `Quirks.AnthropicInlineSystem`, `LearnThinkingOff`, thinking level `xhigh`. Unkeyed literals of those structs need field names. Behavior changes:
+
+| Area | v1.1.1 | Now | What to do |
+|---|---|---|---|
+| Assistant replay (Anthropic, Responses) | Always thinking, text, calls (Responses: reasoning, calls, text), whatever the model's order — a 400 on recent Claude models | The model's own order, via `Layout` | Append `res.AssistantMessage()`, or copy `Layout` |
+| Anthropic `Thinking: "disabled"` | Field omitted: thinking stayed on for models that think by default | `{type: disabled}` sent, with a per-model fallback | — |
+| Anthropic adaptive thinking | `ReasoningContent` empty on recent models | `display: summarized` sent | `Extra["thinking"]` to choose otherwise |
+| Provider error text | Could contain the API key when the provider echoed it | Masked | — |
+| Key or header with control characters | Retried through the whole ladder as a transport error | `ConfigError` before any I/O | Trim the key |
+| Streams | Unbounded | 256 MiB of events, then partial result + error | — |
+| Retry hints | `Retry-After` in whole seconds or a date | Also `Retry-After-Ms`, fractions, `x-should-retry` | — |
+| Error body cut mid-read | Retried as a transport error | The `*APIError` with its status | — |
+| Gemini call ids | Always `call_<n>` | The provider's id when it reports one | Do not parse ids |
+| `gpt-6*` | `max_tokens`, `temperature` sent | `max_completion_tokens`, no `temperature` / `top_p`, as for `gpt-5*` | — |
+| Base URL without a host | Accepted, failed on every request | Rejected as invalid configuration | — |
+| Invalid JSON in a replayed `ToolCall.Arguments` (Anthropic, Gemini) | Opaque marshal error | `ConfigError` naming message and call | — |
 
 ## Upgrading to v1.1.1 (from v1.1.0)
 

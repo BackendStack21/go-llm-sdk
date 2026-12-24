@@ -53,7 +53,14 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 	ctx, cancel := context.WithTimeout(ctx, pc.requestTimeout())
 	defer cancel()
 	var n int
+	off := pc.thinkingOff(req, model)
 	err = pc.withRetry(ctx, func() (time.Duration, error) {
+		if now := pc.thinkingOff(req, model); now != off {
+			off = now // learned on the previous attempt: rebuild once
+			if body, url, err = pc.buildCountRequest(req, model); err != nil {
+				return 0, terminal(err)
+			}
+		}
 		data, _, ra, err := pc.post(ctx, pc.buffered(), url, body)
 		if err != nil {
 			return ra, err
@@ -64,7 +71,7 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 		}
 		n = v
 		return 0, nil
-	}, nil)
+	}, func(apiErr *APIError) bool { return pc.learnThinkingOff(req, model, off, apiErr) })
 	if err != nil {
 		return 0, err
 	}
@@ -73,7 +80,7 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 
 func (pc *providerClient) buildCountRequest(req *ChatRequest, model string) ([]byte, string, error) {
 	if pc.cfg.Format == FormatAnthropic {
-		full, err := buildAnthropicRequestQ(req, model, false, pc.cfg.Quirks)
+		full, err := buildAnthropicRequestQ(req, model, false, pc.cfg.Quirks, pc.thinkingOff(req, model))
 		if err != nil {
 			return nil, "", err
 		}
