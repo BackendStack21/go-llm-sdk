@@ -2,6 +2,7 @@ package llm
 
 import (
 	neturl "net/url"
+	"slices"
 	"strings"
 )
 
@@ -46,8 +47,28 @@ type Quirks struct {
 	// Off by default: Opus 4.8, the 5.x models except Sonnet 5, and newer
 	// accept it; older ones answer 400.
 	AnthropicInlineSystem bool
-	// ReasoningEffort: provider accepts reasoning_effort (OpenAI, GLM-5.3+).
+	// ThinkingObjectModels lists model-name prefixes that take the
+	// "thinking" object on a provider where ThinkingObject is off (Kimi
+	// K2.x; the other Kimi models do not know the field).
+	ThinkingObjectModels []string
+	// ReasoningEffort: provider accepts reasoning_effort (OpenAI, DeepSeek,
+	// GLM-5.2+). Together with ThinkingObject the levels sent are low, high
+	// and max: medium goes out as high, xhigh as max.
 	ReasoningEffort bool
+	// EffortLevels maps model-name prefixes (the longest match wins, ""
+	// matches every model) to the reasoning_effort values the model accepts.
+	// Such a model takes reasoning_effort and no thinking object. A level it
+	// lacks is rounded up, and "disabled" selects the lowest one, or "none"
+	// where listed (Kimi K3 always thinks).
+	EffortLevels map[string][]string
+	// ReasoningObject: provider speaks OpenRouter's reasoning protocol. The
+	// thinking preset is sent as the "reasoning" object, and
+	// Message.ReasoningDetails is replayed as "reasoning_details".
+	ReasoningObject bool
+	// MaxCompletionTokens: send ChatRequest.MaxTokens as
+	// max_completion_tokens for every model; the provider deprecated
+	// max_tokens (Kimi, OpenRouter).
+	MaxCompletionTokens bool
 	// IncludeReasoning: the provider needs the explicit reasoning opt-in
 	// flag on OpenAI-format requests. OpenRouter documents the legacy
 	// `include_reasoning: true` as the equivalent of the canonical
@@ -55,7 +76,7 @@ type Quirks struct {
 	// reasoning at all.
 	IncludeReasoning bool
 	// ForceThinking lists model-name prefixes that reject
-	// thinking.type=disabled outright (GLM-5.3 always reasons; the
+	// thinking.type=disabled outright (GLM-5.3 and 5.4 always reason; the
 	// documented migration is {type: enabled} + reasoning_effort "low").
 	ForceThinking []string
 	// NoJSONSchema: the provider accepts response_format json_object but
@@ -111,10 +132,10 @@ func strconvBool(b bool) string {
 	return "false"
 }
 
-// forceThinkingModel reports whether the model must keep thinking enabled.
-func (q Quirks) forceThinkingModel(model string) bool {
+// hasModelPrefix reports whether a lower-cased model matches any prefix.
+func hasModelPrefix(model string, prefixes []string) bool {
 	m := strings.ToLower(model)
-	for _, p := range q.ForceThinking {
+	for _, p := range prefixes {
 		if strings.HasPrefix(m, p) {
 			return true
 		}
@@ -122,40 +143,93 @@ func (q Quirks) forceThinkingModel(model string) bool {
 	return false
 }
 
+// forceThinkingModel reports whether the model must keep thinking enabled.
+func (q Quirks) forceThinkingModel(model string) bool {
+	return hasModelPrefix(model, q.ForceThinking)
+}
+
+// thinkingObjectModel reports whether the model takes the thinking object.
+func (q Quirks) thinkingObjectModel(model string) bool {
+	return q.ThinkingObject || hasModelPrefix(model, q.ThinkingObjectModels)
+}
+
+// effortLevels is the EffortLevels entry of the model's longest matching
+// prefix, nil when there is none.
+func (q Quirks) effortLevels(model string) []string {
+	m := strings.ToLower(model)
+	var levels []string
+	best := -1
+	for p, l := range q.EffortLevels {
+		if len(p) > best && len(l) > 0 && strings.HasPrefix(m, p) {
+			best, levels = len(p), l
+		}
+	}
+	return levels
+}
+
+// effortNoneAllowed reports whether reasoning_effort "none" can be sent to
+// the model.
+func (q Quirks) effortNoneAllowed(model string) bool {
+	if levels := q.effortLevels(model); levels != nil {
+		return slices.Contains(levels, "none")
+	}
+	return !q.forceThinkingModel(model)
+}
+
+// effortOrder ranks the reasoning_effort vocabulary.
+var effortOrder = []string{"none", "low", "medium", "high", "xhigh", "max"}
+
+// lowHighMax is the vocabulary of DeepSeek and GLM.
+var lowHighMax = []string{"low", "high", "max"}
+
+// effortWithin renders a Thinking preset in a model's reasoning_effort
+// vocabulary: the first accepted level at or above the one asked for, else
+// the highest accepted one. "" (field omitted, the provider's default) for
+// no preset and for "enabled".
+func effortWithin(thinking string, levels []string) string {
+	if thinking == "disabled" {
+		thinking = "none"
+	}
+	at := slices.Index(effortOrder, thinking)
+	if at < 0 {
+		return ""
+	}
+	for _, l := range effortOrder[at:] {
+		if slices.Contains(levels, l) {
+			return l
+		}
+	}
+	for i := at - 1; i >= 0; i-- {
+		if slices.Contains(levels, effortOrder[i]) {
+			return effortOrder[i]
+		}
+	}
+	return ""
+}
+
 // temperatureForbiddenModels lists model prefixes that reject an explicit
 // temperature parameter (only the provider default of 1 is accepted).
 // Matching is model-name-based and provider-agnostic: OpenAI-compatible
 // proxies serving these model IDs enforce the same constraint.
-var temperatureForbiddenModels = []string{"o1", "o3", "o4", "gpt-5", "gpt-6", "kimi-for-coding", "k3"}
+var temperatureForbiddenModels = []string{"o1", "o3", "o4", "gpt-5", "gpt-6", "kimi-for-coding", "k3",
+	"kimi-k3", "kimi-k2.5", "kimi-k2.6", "kimi-k2.7"}
 
 // modelForbidsTemperature reports whether an explicit temperature must be
 // omitted for this model.
 func modelForbidsTemperature(model string) bool {
-	m := strings.ToLower(model)
-	for _, prefix := range temperatureForbiddenModels {
-		if strings.HasPrefix(m, prefix) {
-			return true
-		}
-	}
-	return false
+	return hasModelPrefix(model, temperatureForbiddenModels)
 }
 
 // completionTokenModels lists model prefixes that reject max_tokens in
 // favor of max_completion_tokens (OpenAI o-series, gpt-5 and gpt-6 families).
-// Deliberately narrower than temperatureForbiddenModels: Z.ai/Moonshot
-// models documented against max_tokens keep it.
+// Deliberately narrower than temperatureForbiddenModels: providers that
+// deprecated max_tokens for every model set Quirks.MaxCompletionTokens.
 var completionTokenModels = []string{"o1", "o3", "o4", "gpt-5", "gpt-6"}
 
 // modelUsesCompletionTokens reports whether this model's token limit must
 // be sent as max_completion_tokens.
 func modelUsesCompletionTokens(model string) bool {
-	m := strings.ToLower(model)
-	for _, prefix := range completionTokenModels {
-		if strings.HasPrefix(m, prefix) {
-			return true
-		}
-	}
-	return false
+	return hasModelPrefix(model, completionTokenModels)
 }
 
 // builtinProviders returns the built-in registry, in stable order.
@@ -179,7 +253,7 @@ func builtinProviders() []ProviderConfig {
 			Format:  FormatOpenAI,
 			BaseURL: "https://api.deepseek.com",
 			EnvKeys: []string{"DEEPSEEK_API_KEY"},
-			Quirks:  Quirks{ThinkingObject: true, EchoReasoningWithTools: true, NoJSONSchema: true},
+			Quirks:  Quirks{ThinkingObject: true, ReasoningEffort: true, EchoReasoningWithTools: true, NoJSONSchema: true},
 		},
 		{
 			ID:      "zai",
@@ -189,7 +263,7 @@ func builtinProviders() []ProviderConfig {
 			Quirks: Quirks{
 				ThinkingObject:  true,
 				ReasoningEffort: true,
-				ForceThinking:   []string{"glm-5.3"},
+				ForceThinking:   []string{"glm-5.3", "glm-5.4"},
 			},
 		},
 		{
@@ -197,6 +271,15 @@ func builtinProviders() []ProviderConfig {
 			Format:  FormatOpenAI,
 			BaseURL: "https://api.moonshot.ai/v1",
 			EnvKeys: []string{"KIMI_API_KEY", "MOONSHOT_API_KEY"},
+			Quirks: Quirks{
+				MaxCompletionTokens:  true,
+				ThinkingObjectModels: []string{"kimi-k2.5", "kimi-k2.6", "kimi-k2.7"},
+				ForceThinking:        []string{"kimi-k2.7"},
+				EffortLevels: map[string][]string{
+					"kimi-k3":         {"low", "high", "max"},
+					"kimi-k3.2-flash": {"low", "medium", "high", "xhigh", "max"},
+				},
+			},
 		},
 		{
 			ID:      "anthropic",
@@ -204,6 +287,13 @@ func builtinProviders() []ProviderConfig {
 			BaseURL: "https://api.anthropic.com",
 			EnvKeys: []string{"ANTHROPIC_API_KEY"},
 			Quirks:  Quirks{ThinkingObject: true, AnthropicVersion: "2023-06-01"},
+		},
+		{
+			ID:      "openrouter",
+			Format:  FormatOpenAI,
+			BaseURL: "https://openrouter.ai/api/v1",
+			EnvKeys: []string{"OPENROUTER_API_KEY"},
+			Quirks:  Quirks{ReasoningObject: true, MaxCompletionTokens: true},
 		},
 	}
 }

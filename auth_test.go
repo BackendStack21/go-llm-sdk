@@ -61,20 +61,21 @@ func TestResolveEnvProvider_BaseURLOverride(t *testing.T) {
 
 func TestSDK_WithEnv_MultipleAuthenticatedEndpoints(t *testing.T) {
 	env := map[string]string{
-		"OPENAI_API_KEY":    "a",
-		"DEEPSEEK_API_KEY":  "b",
-		"ANTHROPIC_API_KEY": "c",
-		"GEMINI_API_KEY":    "d",
-		"KIMI_API_KEY":      "e",
-		"ZAI_API_KEY":       "f",
+		"OPENAI_API_KEY":     "a",
+		"DEEPSEEK_API_KEY":   "b",
+		"ANTHROPIC_API_KEY":  "c",
+		"GEMINI_API_KEY":     "d",
+		"KIMI_API_KEY":       "e",
+		"ZAI_API_KEY":        "f",
+		"OPENROUTER_API_KEY": "g",
 	}
 	sdk := New(WithEnv(func(k string) (string, bool) { v, ok := env[k]; return v, ok }))
 
 	got := sdk.Providers()
-	if len(got) != 6 {
-		t.Fatalf("Providers() = %d entries, want 6", len(got))
+	if len(got) != 7 {
+		t.Fatalf("Providers() = %d entries, want 7", len(got))
 	}
-	wantOrder := []string{"openai", "gemini", "deepseek", "zai", "kimi", "anthropic"}
+	wantOrder := []string{"openai", "gemini", "deepseek", "zai", "kimi", "anthropic", "openrouter"}
 	for i, p := range got {
 		if p.ID() != wantOrder[i] {
 			t.Errorf("Providers()[%d] = %s, want %s", i, p.ID(), wantOrder[i])

@@ -7,8 +7,8 @@ import (
 
 func TestBuiltinProviders_RegistryFacts(t *testing.T) {
 	builtins := builtinProviders()
-	if len(builtins) != 6 {
-		t.Fatalf("builtins = %d, want 6", len(builtins))
+	if len(builtins) != 7 {
+		t.Fatalf("builtins = %d, want 7", len(builtins))
 	}
 	byID := map[string]ProviderConfig{}
 	for _, b := range builtins {
@@ -24,6 +24,7 @@ func TestBuiltinProviders_RegistryFacts(t *testing.T) {
 		{"deepseek", []string{"DEEPSEEK_API_KEY"}},
 		{"zai", []string{"ZAI_API_KEY"}},
 		{"kimi", []string{"KIMI_API_KEY", "MOONSHOT_API_KEY"}},
+		{"openrouter", []string{"OPENROUTER_API_KEY"}},
 		{"anthropic", []string{"ANTHROPIC_API_KEY"}},
 	}
 	for _, c := range cases {
@@ -37,8 +38,8 @@ func TestBuiltinProviders_RegistryFacts(t *testing.T) {
 	if !byID["openai"].Quirks.ReasoningEffort || byID["openai"].Quirks.ThinkingObject {
 		t.Error("openai quirks: want ReasoningEffort only")
 	}
-	if !byID["deepseek"].Quirks.ThinkingObject || byID["deepseek"].Quirks.ReasoningEffort {
-		t.Error("deepseek quirks: want ThinkingObject, no ReasoningEffort")
+	if !byID["deepseek"].Quirks.ThinkingObject || !byID["deepseek"].Quirks.ReasoningEffort {
+		t.Error("deepseek quirks: want ThinkingObject + ReasoningEffort")
 	}
 	// EchoReasoningWithTools is the flag that keeps a DeepSeek tool loop alive
 	// (dropping it means the 400 recurs on every later request), so it is pinned
@@ -47,14 +48,14 @@ func TestBuiltinProviders_RegistryFacts(t *testing.T) {
 	if !byID["deepseek"].Quirks.EchoReasoningWithTools {
 		t.Error("deepseek quirks: want EchoReasoningWithTools (tool loops 400 without it)")
 	}
-	for _, id := range []string{"openai", "gemini", "zai", "kimi", "anthropic"} {
+	for _, id := range []string{"openai", "gemini", "zai", "kimi", "anthropic", "openrouter"} {
 		if byID[id].Quirks.EchoReasoningWithTools {
 			t.Errorf("%s quirks: EchoReasoningWithTools must stay off — no provider documentation confirms the requirement (zai/GLM included)", id)
 		}
 	}
 	zq := byID["zai"].Quirks
-	if !zq.ThinkingObject || !zq.ReasoningEffort || len(zq.ForceThinking) != 1 || zq.ForceThinking[0] != "glm-5.3" {
-		t.Errorf("zai quirks = %+v, want ThinkingObject+ReasoningEffort+ForceThinking[glm-5.3]", zq)
+	if !zq.ThinkingObject || !zq.ReasoningEffort || strings.Join(zq.ForceThinking, ",") != "glm-5.3,glm-5.4" {
+		t.Errorf("zai quirks = %+v, want ThinkingObject+ReasoningEffort+ForceThinking[glm-5.3 glm-5.4]", zq)
 	}
 	if !byID["anthropic"].Quirks.ThinkingObject || byID["anthropic"].Quirks.AnthropicVersion != "2023-06-01" {
 		t.Error("anthropic quirks: want ThinkingObject + version header")

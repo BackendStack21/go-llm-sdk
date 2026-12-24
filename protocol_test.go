@@ -247,7 +247,7 @@ func TestXHighThinking(t *testing.T) {
 		t.Errorf("chat effort = %q", oa.ReasoningEffort)
 	}
 	glm := buildOpenAIRequest(ProviderConfig{Quirks: Quirks{ReasoningEffort: true, ThinkingObject: true}}, req(false), "glm-5.3", false, false)
-	if glm.ReasoningEffort != "high" || glm.Thinking.Type != "enabled" {
+	if glm.ReasoningEffort != "max" || glm.Thinking.Type != "enabled" {
 		t.Errorf("glm = %q %+v", glm.ReasoningEffort, glm.Thinking)
 	}
 	if rs := buildResponsesRequest(req(true), "gpt-5.6", false); rs.Reasoning.Effort != "xhigh" {

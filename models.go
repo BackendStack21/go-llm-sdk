@@ -110,6 +110,10 @@ type oaModelEntry struct {
 	ContextLength int    `json:"context_length"`   // OpenRouter, Together, some providers
 	MaxContext    int    `json:"max_context"`      // fallback field name
 	MaxInput      int    `json:"max_input_tokens"` // common alternative
+	// OpenRouter.
+	Name                oaFlexString    `json:"name"`
+	TopProvider         json.RawMessage `json:"top_provider"`
+	SupportedParameters json.RawMessage `json:"supported_parameters"`
 }
 
 type oaModelsResponse struct {
@@ -140,7 +144,16 @@ func listModelsOpenAI(ctx context.Context, pc *providerClient) ([]Model, error) 
 	}
 	out := make([]Model, 0, len(entries))
 	for _, m := range entries {
-		mm := Model{ID: m.ID}
+		mm := Model{ID: m.ID, DisplayName: string(m.Name)}
+		var top struct {
+			MaxCompletionTokens oaInt `json:"max_completion_tokens"`
+		}
+		if json.Unmarshal(m.TopProvider, &top) == nil {
+			mm.MaxOutputTokens = int(top.MaxCompletionTokens)
+		}
+		if json.Unmarshal(m.SupportedParameters, &mm.Capabilities) != nil {
+			mm.Capabilities = nil // absent or another shape: unknown
+		}
 		if m.CreatedAt > 0 {
 			mm.CreatedAt = time.Unix(m.CreatedAt, 0).UTC()
 		}

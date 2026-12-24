@@ -240,7 +240,7 @@ func (pc *providerClient) buildFormatBody(req *ChatRequest, model string, stream
 			return body, pc.base + "/responses", err
 		}
 		oa := buildOpenAIRequest(pc.cfg, req, model, stream, !pc.learn.dropStreamOptions.Load())
-		if pc.learn.forceNoneEffort.Load() && len(req.Tools) > 0 {
+		if pc.learn.forceNoneEffort.Load() && len(req.Tools) > 0 && pc.cfg.Quirks.effortNoneAllowed(model) {
 			oa = reasoningEffortNonePatched(oa)
 		}
 		body, err := json.Marshal(oa)
@@ -398,6 +398,10 @@ func (pc *providerClient) httpError(status int, body []byte) *APIError {
 				msg = string(e.Message)
 			}
 			code, _ = c.(string)
+			// Kimi names an exhausted account in the error type only.
+			if code == "" && env.Error != nil && env.Error.Type == kimiQuotaExhaustedCode {
+				code = kimiQuotaExhaustedCode
+			}
 		}
 	}
 	if msg == "" && len(body) > 0 {
@@ -482,22 +486,29 @@ func streamRejected(e *APIError) bool {
 // workspace or organization spend limit, which resets monthly.
 const anthropicSpendLimitCode = "enforced_spend_limit_reached"
 
+// kimiQuotaExhaustedCode is the error.type of a Kimi 429 raised by an empty
+// balance; plain rate limits use rate_limit_reached_error.
+const kimiQuotaExhaustedCode = "exceeded_current_quota_error"
+
 // billingExhausted reports whether a 429 is really a permanent
 // billing/resource failure (e.g. Z.ai "Insufficient balance or no resource
 // package", OpenAI "insufficient_quota", Anthropic's enforced spend limit).
 // Only a recharge or a raised limit fixes it, so running the full backoff
-// ladder is wasted time.
+// ladder is wasted time. Z.ai's plan limits (codes 1308 and up) reset after
+// hours or days, which no ladder outlives either.
 func billingExhausted(e *APIError) bool {
 	if e == nil || e.Status != http.StatusTooManyRequests {
 		return false
 	}
-	if e.Code == "insufficient_quota" || e.Code == anthropicSpendLimitCode {
+	switch e.Code {
+	case "insufficient_quota", anthropicSpendLimitCode, kimiQuotaExhaustedCode:
 		return true
 	}
 	m := strings.ToLower(e.Message)
 	return strings.Contains(m, "insufficient balance") ||
 		strings.Contains(m, "insufficient_quota") ||
 		strings.Contains(m, "no resource package") ||
+		strings.Contains(m, "limit will reset at") ||
 		strings.Contains(m, "exceeded your current quota")
 }
 
@@ -534,7 +545,7 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 		switch {
 		case pc.learnThinkingOff(req, model, off, apiErr):
 			return learnRetryFree
-		case pc.learnFromChatError(req, apiErr):
+		case pc.learnFromChatError(req, model, apiErr):
 			return learnRetry
 		}
 		return learnNone
@@ -547,7 +558,7 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 
 // learnFromChatError engages the buffered path's learn-once fallbacks for
 // a 400 and reports whether the request should be retried immediately.
-func (pc *providerClient) learnFromChatError(req *ChatRequest, apiErr *APIError) bool {
+func (pc *providerClient) learnFromChatError(req *ChatRequest, model string, apiErr *APIError) bool {
 	if apiErr.Status != http.StatusBadRequest || len(req.Tools) == 0 {
 		return false
 	}
@@ -557,13 +568,22 @@ func (pc *providerClient) learnFromChatError(req *ChatRequest, apiErr *APIError)
 		// Completions; retry on /responses so reasoning stays on.
 		pc.engageLearn(&pc.learn.forceResponses, LearnResponses, apiErr)
 		return true
-	case !pc.learn.forceNoneEffort.Load() && reasoningEffortRejected(apiErr):
+	case !pc.learn.forceNoneEffort.Load() && pc.learnsNoneEffort(req, model) && reasoningEffortRejected(apiErr):
 		// Learn the constraint once; retry immediately with effort pinned
 		// to "none".
 		pc.engageLearn(&pc.learn.forceNoneEffort, LearnNoneEffort, apiErr)
 		return true
 	}
 	return false
+}
+
+// learnsNoneEffort reports whether pinning reasoning_effort to "none" can
+// help this request's model: one that always thinks rejects that value too.
+func (pc *providerClient) learnsNoneEffort(req *ChatRequest, model string) bool {
+	if model == "" {
+		model = req.Model
+	}
+	return pc.cfg.Quirks.effortNoneAllowed(model)
 }
 
 // jsonTool is the Anthropic JSON-mode tool for req ("" elsewhere).
@@ -655,7 +675,7 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 			attemptMapper = mapResponsesStreamEvent
 		}
 
-		out := pc.attemptStream(deadlineCtx, url, body, attemptMapper, onDelta, len(req.Tools) > 0, pc.jsonTool(req))
+		out := pc.attemptStream(deadlineCtx, url, body, attemptMapper, onDelta, len(req.Tools) > 0, len(req.Tools) > 0 && pc.learnsNoneEffort(req, model), pc.jsonTool(req))
 		if out.apiErr != nil && !out.learnRetry && pc.learnThinkingOff(req, model, off, out.apiErr) {
 			out.learnRetry = true
 			n++ // a free retry, see learnRetryFree
@@ -757,8 +777,9 @@ func (o *streamOutcome) success() bool {
 }
 
 // attemptStream performs one streaming attempt. learnEffort enables the
-// reasoning_effort learn-once trigger (set when the request carries tools).
-func (pc *providerClient) attemptStream(ctx context.Context, url string, body []byte, mapper streamEventMapper, onDelta func(Delta) error, learnEffort bool, jsonTool string) streamOutcome {
+// /responses learn-once trigger (set when the request carries tools) and
+// learnNone the reasoning_effort one (also requires a model that takes "none").
+func (pc *providerClient) attemptStream(ctx context.Context, url string, body []byte, mapper streamEventMapper, onDelta func(Delta) error, learnEffort, learnNone bool, jsonTool string) streamOutcome {
 	req, rerr := pc.newRequest(ctx, httpExchange{
 		method: http.MethodPost, url: url, body: body,
 		ctype: "application/json", accept: "text/event-stream",
@@ -782,7 +803,7 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 		case learnEffort && !pc.learn.forceResponses.Load() && responsesRequired(e):
 			pc.engageLearn(&pc.learn.forceResponses, LearnResponses, e)
 			return streamOutcome{learnRetry: true, apiErr: e}
-		case learnEffort && !pc.learn.forceNoneEffort.Load() && reasoningEffortRejected(e):
+		case learnNone && !pc.learn.forceNoneEffort.Load() && reasoningEffortRejected(e):
 			pc.engageLearn(&pc.learn.forceNoneEffort, LearnNoneEffort, e)
 			return streamOutcome{learnRetry: true, apiErr: e}
 		case streamRejected(e):
@@ -932,17 +953,18 @@ type streamAccum struct {
 	stopReason        string // provider's own stop reason, verbatim
 	sawFinish         bool   // provider sent a completion signal (even an unmapped one)
 	usage             Usage
-	emitted           bool           // any delta delivered to the consumer
-	thinkingSignature string         // legacy single signature (last block's)
-	signedBlock       *thinkingAccum // last block that received a signature delta
-	layout            []BlockRef     // blocks in arrival order (see finishLayout)
-	layoutOrder       []BlockKind    // the format's default order; nil = format has no layout
-	textIndex         int            // provider index of the text block being accumulated
-	jsonTool          string         // Anthropic JSON-mode synthetic tool name ("" = off)
-	jsonBlock         int            // content-block index of the JSON-mode tool_use (-1 = none)
-	jsonWritten       bool           // JSON-mode tool input produced any content
-	lastToolKey       int            // OpenAI-format: provider key of the most recent tool-call delta
-	metaID, metaModel string         // provider-reported response id / model
+	emitted           bool                    // any delta delivered to the consumer
+	thinkingSignature string                  // legacy single signature (last block's)
+	signedBlock       *thinkingAccum          // last block that received a signature delta
+	layout            []BlockRef              // blocks in arrival order (see finishLayout)
+	layoutOrder       []BlockKind             // the format's default order; nil = format has no layout
+	textIndex         int                     // provider index of the text block being accumulated
+	jsonTool          string                  // Anthropic JSON-mode synthetic tool name ("" = off)
+	jsonBlock         int                     // content-block index of the JSON-mode tool_use (-1 = none)
+	jsonWritten       bool                    // JSON-mode tool input produced any content
+	lastToolKey       int                     // OpenAI-format: provider key of the most recent tool-call delta
+	metaID, metaModel string                  // provider-reported response id / model
+	details           []*reasoningDetailAccum // OpenAI-format reasoning_details, in order
 }
 
 func newStreamAccum() *streamAccum {
@@ -1057,6 +1079,7 @@ func (a *streamAccum) result() *ChatResult {
 		Content:           a.content.String(),
 		ReasoningContent:  a.reasoning.String(),
 		ThinkingSignature: a.thinkingSignature,
+		ReasoningDetails:  a.reasoningDetails(),
 		FinishReason:      a.finishReason,
 		Usage:             a.usage,
 		Refusal:           a.refusal.String(),

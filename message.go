@@ -118,7 +118,7 @@ type ThinkingBlock struct {
 // Message is one canonical chat message. For RoleTool messages, ToolCallID
 // and ToolName identify the call being answered and Content carries the
 // tool result. ReasoningContent is provider-reported thinking text
-// (deepseek-reasoner, anthropic thinking, gemini thoughts). The SDK
+// (OpenAI-format reasoning_content, anthropic thinking, gemini thoughts). The SDK
 // replays it where a provider requires conversation continuity:
 // OpenAI-format assistant messages echo it as reasoning_content
 // (DeepSeek tool loops; with tools present the key is echoed even
@@ -140,7 +140,11 @@ type Message struct {
 	// assistant turn, in order. When set it supersedes ReasoningContent and
 	// ThinkingSignature on Anthropic and Responses requests.
 	ThinkingBlocks []ThinkingBlock
-	ToolCalls      []ToolCall
+	// ReasoningDetails replays OpenRouter's typed reasoning array unmodified
+	// (Quirks.ReasoningObject); it then supersedes ReasoningContent. Copy it
+	// from ChatResult.ReasoningDetails, as AssistantMessage does.
+	ReasoningDetails json.RawMessage
+	ToolCalls        []ToolCall
 	// Layout replays an assistant turn's blocks in the order the provider
 	// produced them (Anthropic, OpenAI Responses). Copy it from
 	// ChatResult.Layout, as AssistantMessage does. It is ignored when it no
@@ -340,7 +344,11 @@ type ChatResult struct {
 	// ThinkingBlocks lists every signed reasoning segment in response order
 	// (Anthropic thinking/redacted_thinking, Responses reasoning items).
 	ThinkingBlocks []ThinkingBlock
-	ToolCalls      []ToolCall
+	// ReasoningDetails is the reasoning_details JSON array of an
+	// OpenAI-format response (OpenRouter), opaque and complete: signatures
+	// and encrypted entries included. Nil when none was sent.
+	ReasoningDetails json.RawMessage
+	ToolCalls        []ToolCall
 	// Layout is the order of the turn's text, thinking and tool-call blocks
 	// (Anthropic, OpenAI Responses). It is nil when the format's default
 	// order already matches. Carry it on the replayed assistant Message:
@@ -405,6 +413,9 @@ func (r *ChatResult) AssistantMessage() Message {
 	m.ThinkingSignature = r.ThinkingSignature
 	if len(r.ThinkingBlocks) > 0 {
 		m.ThinkingBlocks = append([]ThinkingBlock(nil), r.ThinkingBlocks...)
+	}
+	if len(r.ReasoningDetails) > 0 {
+		m.ReasoningDetails = append(json.RawMessage(nil), r.ReasoningDetails...)
 	}
 	if len(r.ToolCalls) > 0 {
 		m.ToolCalls = append([]ToolCall(nil), r.ToolCalls...)
