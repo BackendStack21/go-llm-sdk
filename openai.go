@@ -255,16 +255,17 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 		out.Tools = append(out.Tools, oaToolDef{Type: "function", Function: fn})
 	}
 
+	fixedSampling := modelForbidsTemperature(model) || hasModelPrefix(model, q.FixedSampling)
 	// Temperature: 0 → omit (provider default); negative → explicit 0.
 	// Models that only accept the default temperature never get the field.
-	if req.Temperature != 0 && !modelForbidsTemperature(model) {
+	if req.Temperature != 0 && !fixedSampling {
 		t := req.Temperature
 		if t < 0 {
 			t = 0
 		}
 		out.Temperature = &t
 	}
-	if req.TopP != 0 && !modelForbidsTemperature(model) {
+	if req.TopP != 0 && !fixedSampling {
 		p := req.TopP
 		if p < 0 {
 			p = 0
@@ -740,6 +741,21 @@ func mapOpenAIFinishReason(s string) string {
 	}
 }
 
+// oaFailedFinish lists the finish reasons that report a provider failure, not
+// an end: Z.ai network_error, DeepSeek insufficient_system_resource and
+// OpenRouter error. What was generated before is incomplete.
+var oaFailedFinish = map[string]bool{
+	"network_error": true, "insufficient_system_resource": true, "error": true,
+}
+
+// failedFinish is the error for such a finish reason, nil for any other.
+func failedFinish(reason string) error {
+	if !oaFailedFinish[reason] {
+		return nil
+	}
+	return fmt.Errorf("%w: finish_reason %s", errGenerationFailed, reason)
+}
+
 // parseOpenAIResponse parses a buffered chat-completions response body.
 func parseOpenAIResponse(body []byte) (*ChatResult, error) {
 	var r oaResponse
@@ -780,7 +796,7 @@ func parseOpenAIResponse(body []byte) (*ChatResult, error) {
 	if r.Usage != nil {
 		res.Usage = usageFromOpenAI(r.Usage)
 	}
-	return res, nil
+	return res, failedFinish(ch.FinishReason)
 }
 
 // ── streaming ────────────────────────────────────────────────────────────
@@ -860,6 +876,9 @@ func mapOpenAIStreamEvent(data []byte, acc *streamAccum) (deltas []Delta, done b
 		}
 		if ch.FinishReason != "" {
 			acc.stopReason = ch.FinishReason
+			if err := failedFinish(ch.FinishReason); err != nil {
+				return deltas, false, err
+			}
 			acc.finishReason = mapOpenAIFinishReason(ch.FinishReason)
 			if acc.finishReason == FinishStop && len(acc.calls) > 0 {
 				acc.finishReason = FinishToolCalls

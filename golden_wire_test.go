@@ -60,7 +60,7 @@ func TestGoldenWireBodiesUnchanged(t *testing.T) {
 	for _, c := range goldenWires {
 		t.Run(c.name, func(t *testing.T) {
 			pc := newProviderClient(ProviderConfig{ID: string(c.format), Format: c.format, BaseURL: "https://x"}, nil, nil)
-			body, url, err := pc.buildChatRequest(c.req(), c.model, false)
+			body, url, err := pc.buildChatRequest(c.req(), c.model, false, anthropicOffDisabled)
 			if err != nil {
 				t.Fatal(err)
 			}

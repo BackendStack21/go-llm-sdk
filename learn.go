@@ -2,6 +2,7 @@ package llm
 
 import (
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,66 +101,108 @@ func (pc *providerClient) thinkingOff(req *ChatRequest, model string) string {
 	if pc.cfg.Format != FormatAnthropic || req == nil || req.Thinking != "disabled" {
 		return anthropicOffOmit
 	}
-	if model == "" {
-		model = req.Model
-	}
 	if v, ok := pc.learn.thinkingOff.Load(model); ok {
 		return v.(string)
 	}
 	return anthropicOffDisabled
 }
 
-// thinkingTypeRejected reports whether a (lower-cased) 400 message rejects
-// the thinking.type value itself. A complaint about a thinking block in the
-// messages, or about combining the value with an effort level, says nothing
-// about the model and must surface instead.
-func thinkingTypeRejected(msg, sent string) bool {
-	// The two wordings Anthropic documents. Both go on with advice that may
-	// mention effort, so they are matched before the exclusions.
+// thinkingParam finds the parameter in a (lower-cased) error message; a model
+// or tool name such as "claude-x-thinking" is not it.
+var thinkingParam = regexp.MustCompile(`(?:^|[^a-z0-9_-])thinking(?:[^a-z0-9_-]|$)`)
+
+// thinkingTypeRejected reports whether a (lower-cased) 400 message may reject
+// the thinking.type value itself. Gateways word this freely, so any mention
+// of the parameter counts, except where the complaint is about something
+// else: a thinking block in the messages, a feature that needs thinking on,
+// or an effort level the caller set (ownEffort).
+func thinkingTypeRejected(msg, sent string, ownEffort bool) bool {
+	// The two wordings Anthropic documents go on with advice that may
+	// mention effort or messages: matched before the exclusions.
 	if strings.Contains(msg, "thinking.type."+sent) && strings.Contains(msg, "not supported for this model") {
 		return true
 	}
 	if sent == anthropicOffDisabled && strings.Contains(msg, "to turn thinking off on this model") {
 		return true
 	}
-	if !strings.Contains(msg, "thinking") || strings.Contains(msg, "messages.") || strings.Contains(msg, "effort") {
+	switch {
+	case strings.Contains(msg, "messages."),
+		strings.Contains(msg, "thinking is disabled"),
+		ownEffort && strings.Contains(msg, "effort"):
 		return false
 	}
-	return strings.Contains(msg, sent) || strings.Contains(msg, "not supported")
+	return thinkingParam.MatchString(msg)
 }
 
-// learnThinkingOff handles a 400 that rejects the thinking.type sent for
-// Thinking "disabled", and reports whether to retry immediately. sent is the
-// value the failed attempt carried. Each model steps down at most twice:
-// disabled → between_tools (only when the error offers it) → omitted.
-func (pc *providerClient) learnThinkingOff(req *ChatRequest, model, sent string, apiErr *APIError) bool {
-	if sent == anthropicOffOmit || apiErr.Status != http.StatusBadRequest {
-		return false
-	}
-	if _, own := req.Extra["thinking"]; own {
-		return false // the caller's object was sent, not ours
-	}
-	msg := strings.ToLower(apiErr.Message)
-	if !thinkingTypeRejected(msg, sent) {
-		return false
-	}
-	next := anthropicOffOmit
-	if sent == anthropicOffDisabled && strings.Contains(msg, anthropicOffBetweenTools) {
-		next = anthropicOffBetweenTools
-	}
-	if model == "" {
+// thinkingOffStep walks one call down the values for Thinking "disabled":
+// disabled → between_tools (only when the error offers it) → omitted. What it
+// ends on is shared with later requests only once the provider accepted it,
+// so a 400 about something else never changes them.
+type thinkingOffStep struct {
+	pc    *providerClient
+	req   *ChatRequest
+	model string
+	sent  string    // value of the attempt in flight
+	next  string    // replacement on trial
+	cause *APIError // the rejection behind next; nil = nothing on trial
+}
+
+func (pc *providerClient) newThinkingOffStep(req *ChatRequest, model string) *thinkingOffStep {
+	if model == "" && req != nil {
 		model = req.Model
 	}
-	var swapped bool
-	if sent == anthropicOffDisabled {
-		_, loaded := pc.learn.thinkingOff.LoadOrStore(model, next)
-		swapped = !loaded
-	} else {
-		swapped = pc.learn.thinkingOff.CompareAndSwap(model, sent, next)
+	return &thinkingOffStep{pc: pc, req: req, model: model}
+}
+
+// value is the thinking.type for the attempt about to be sent.
+func (s *thinkingOffStep) value() string {
+	s.sent = s.next
+	if s.cause == nil {
+		s.sent = s.pc.thinkingOff(s.req, s.model)
 	}
-	if swapped {
-		pc.notifyLearned(LearnThinkingOff, apiErr)
+	return s.sent
+}
+
+// rejected handles the failed attempt's error and reports whether to retry
+// immediately with the next value.
+func (s *thinkingOffStep) rejected(apiErr *APIError) bool {
+	if s.sent == anthropicOffOmit || apiErr.Status != http.StatusBadRequest {
+		return false
 	}
-	// Not swapped: another request already learned it; retry on its value.
+	if _, own := s.req.Extra["thinking"]; own {
+		return false // the caller's object was sent, not ours
+	}
+	_, ownEffort := s.req.Extra["output_config"]
+	msg := strings.ToLower(apiErr.Message)
+	if !thinkingTypeRejected(msg, s.sent, ownEffort) {
+		return false
+	}
+	s.next, s.cause = anthropicOffOmit, apiErr
+	if s.sent == anthropicOffDisabled && strings.Contains(msg, anthropicOffBetweenTools) {
+		s.next = anthropicOffBetweenTools
+	}
 	return true
+}
+
+// accepted shares the value on trial after a successful response. The learned
+// value only ever steps down.
+func (s *thinkingOffStep) accepted() {
+	if s.cause == nil {
+		return
+	}
+	cause := s.cause
+	s.cause = nil
+	for {
+		old, loaded := s.pc.learn.thinkingOff.LoadOrStore(s.model, s.next)
+		if loaded {
+			if old == s.next || old == anthropicOffOmit {
+				return // another request learned it first
+			}
+			if !s.pc.learn.thinkingOff.CompareAndSwap(s.model, old, s.next) {
+				continue
+			}
+		}
+		s.pc.notifyLearned(LearnThinkingOff, cause)
+		return
+	}
 }

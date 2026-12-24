@@ -146,6 +146,10 @@ var maxStreamSize = 256 << 20
 // errStreamTooLarge ends a stream past maxStreamSize; never retried.
 var errStreamTooLarge = errors.New("llm: stream exceeds the size limit")
 
+// errGenerationFailed marks a 2xx response whose finish reason says the
+// provider gave up mid-generation (see oaFailedFinish).
+var errGenerationFailed = errors.New("llm: provider ended the generation early")
+
 // errPrematureClose marks a 200+SSE stream the provider closed before its
 // completion signal; retryable only before the first delta.
 var errPrematureClose = errors.New("llm: provider closed the stream before completion")
@@ -199,12 +203,13 @@ func validateChatRequest(req *ChatRequest, model string) (string, error) {
 
 // buildChatRequest dispatches format-specific serialization. stream=false
 // yields the buffered request; stream=true the SSE request.
-func (pc *providerClient) buildChatRequest(req *ChatRequest, model string, stream bool) ([]byte, string, error) {
+// thinkingOff: see thinkingOffStep.
+func (pc *providerClient) buildChatRequest(req *ChatRequest, model string, stream bool, thinkingOff string) ([]byte, string, error) {
 	model, err := validateChatRequest(req, model)
 	if err != nil {
 		return nil, "", err
 	}
-	body, url, err := pc.buildFormatBody(req, model, stream)
+	body, url, err := pc.buildFormatBody(req, model, stream, thinkingOff)
 	if err != nil {
 		return nil, "", err
 	}
@@ -213,10 +218,10 @@ func (pc *providerClient) buildChatRequest(req *ChatRequest, model string, strea
 }
 
 // buildFormatBody serializes a validated request in the provider's format.
-func (pc *providerClient) buildFormatBody(req *ChatRequest, model string, stream bool) ([]byte, string, error) {
+func (pc *providerClient) buildFormatBody(req *ChatRequest, model string, stream bool, thinkingOff string) ([]byte, string, error) {
 	switch pc.cfg.Format {
 	case FormatAnthropic:
-		body, err := buildAnthropicRequestQ(req, model, stream, pc.cfg.Quirks, pc.thinkingOff(req, model))
+		body, err := buildAnthropicRequestQ(req, model, stream, pc.cfg.Quirks, thinkingOff)
 		return body, pc.base + "/v1/messages", err
 	case FormatGemini:
 		body, err := buildGeminiRequest(req, model, stream)
@@ -376,6 +381,11 @@ func (pc *providerClient) httpError(status int, body []byte) *APIError {
 		if json.Unmarshal(body, &eb) == nil && eb.Error.Message != "" {
 			msg, code = eb.Error.Message, eb.Error.Status
 		}
+		// A daily quota outlasts any ladder; the per-minute ones, with the
+		// same message, do not.
+		if status == http.StatusTooManyRequests && geminiDailyQuota(body) {
+			e.Retryable = false
+		}
 	default:
 		// OpenAI's canonical envelope nests the error object; some gateways
 		// send the fields top-level, and framework defaults pair a bare
@@ -494,8 +504,9 @@ const kimiQuotaExhaustedCode = "exceeded_current_quota_error"
 // billing/resource failure (e.g. Z.ai "Insufficient balance or no resource
 // package", OpenAI "insufficient_quota", Anthropic's enforced spend limit).
 // Only a recharge or a raised limit fixes it, so running the full backoff
-// ladder is wasted time. Z.ai's plan limits (codes 1308 and up) reset after
-// hours or days, which no ladder outlives either.
+// ladder is wasted time. Z.ai's plan limits (a 13xx code and "Usage limit
+// reached … will reset at …") last hours or days, which no ladder outlives
+// either.
 func billingExhausted(e *APIError) bool {
 	if e == nil || e.Status != http.StatusTooManyRequests {
 		return false
@@ -508,8 +519,35 @@ func billingExhausted(e *APIError) bool {
 	return strings.Contains(m, "insufficient balance") ||
 		strings.Contains(m, "insufficient_quota") ||
 		strings.Contains(m, "no resource package") ||
-		strings.Contains(m, "limit will reset at") ||
-		strings.Contains(m, "exceeded your current quota")
+		// Gemini words its per-minute limits like OpenAI's empty balance.
+		(e.Code != "RESOURCE_EXHAUSTED" && strings.Contains(m, "exceeded your current quota")) ||
+		(len(e.Code) == 4 && strings.HasPrefix(e.Code, "13") &&
+			(strings.Contains(m, "usage limit") || strings.Contains(m, "limit will reset at")))
+}
+
+// geminiDailyQuota reports whether a Gemini 429 names a per-day quota in its
+// QuotaFailure detail.
+func geminiDailyQuota(body []byte) bool {
+	var eb struct {
+		Error struct {
+			Details []struct {
+				Violations []struct {
+					QuotaID string `json:"quotaId"`
+				} `json:"violations"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &eb) != nil {
+		return false
+	}
+	for _, d := range eb.Error.Details {
+		for _, v := range d.Violations {
+			if strings.Contains(v.QuotaID, "PerDay") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ── buffered chat ────────────────────────────────────────────────────────
@@ -527,10 +565,10 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 	ctx, cancel := context.WithTimeout(ctx, pc.requestTimeout())
 	defer cancel()
 	var res *ChatResult
-	var off string
+	off := pc.newThinkingOffStep(req, model)
 	err := pc.withRetry(ctx, func() (time.Duration, error) {
-		off = pc.thinkingOff(req, model)
-		body, url, err := pc.buildChatRequest(req, model, false)
+		res = nil
+		body, url, err := pc.buildChatRequest(req, model, false, off.value())
 		if err != nil {
 			return 0, terminal(err)
 		}
@@ -538,12 +576,16 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 		if err != nil {
 			return ra, err
 		}
+		off.accepted()
 		res, err = pc.parseResponse(data, url, pc.jsonTool(req))
 		res.withHeaderMeta(hdr)
+		if errors.Is(err, errGenerationFailed) && res.empty() {
+			return 0, err // nothing was generated: retry like a transport error
+		}
 		return 0, terminal(err)
 	}, func(apiErr *APIError) learnAction {
 		switch {
-		case pc.learnThinkingOff(req, model, off, apiErr):
+		case off.rejected(apiErr):
 			return learnRetryFree
 		case pc.learnFromChatError(req, model, apiErr):
 			return learnRetry
@@ -551,6 +593,9 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 		return learnNone
 	})
 	if err != nil {
+		if errors.Is(err, errGenerationFailed) {
+			return res, err // what was generated before the provider gave up
+		}
 		return nil, err
 	}
 	return res, nil
@@ -656,6 +701,7 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 		rateErr *APIError
 		rateRA  time.Duration
 	)
+	off := pc.newThinkingOffStep(req, model)
 	for attempt := 0; attempt < n; attempt++ {
 		if err := deadlineCtx.Err(); err != nil {
 			break
@@ -665,8 +711,7 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 			// this call's remaining budget, never a fresh one.
 			return pc.call(deadlineCtx, req, model)
 		}
-		off := pc.thinkingOff(req, model)
-		body, url, err := pc.buildChatRequest(req, model, true)
+		body, url, err := pc.buildChatRequest(req, model, true, off.value())
 		if err != nil {
 			return nil, err
 		}
@@ -676,9 +721,12 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 		}
 
 		out := pc.attemptStream(deadlineCtx, url, body, attemptMapper, onDelta, len(req.Tools) > 0, len(req.Tools) > 0 && pc.learnsNoneEffort(req, model), pc.jsonTool(req))
-		if out.apiErr != nil && !out.learnRetry && pc.learnThinkingOff(req, model, off, out.apiErr) {
+		if out.apiErr != nil && !out.learnRetry && off.rejected(out.apiErr) {
 			out.learnRetry = true
 			n++ // a free retry, see learnRetryFree
+		}
+		if out.result != nil {
+			off.accepted()
 		}
 		switch {
 		case out.bufferedResponse:

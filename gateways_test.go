@@ -191,9 +191,7 @@ func TestGateways_FinishReasons(t *testing.T) {
 	for raw, want := range map[string]string{
 		"sensitive":                     FinishContentFilter,
 		"model_context_window_exceeded": FinishLength,
-		"network_error":                 "",
-		"insufficient_system_resource":  "",
-		"error":                         "",
+		"something_new":                 "",
 	} {
 		res, err := parseOpenAIResponse([]byte(`{"choices":[{"message":{"content":"x"},"finish_reason":"` + raw + `"}]}`))
 		if err != nil || res.FinishReason != want || res.Meta.StopReason != raw {

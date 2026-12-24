@@ -51,7 +51,9 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 		r.Extra = nil
 		req = &r
 	}
-	body, url, err := pc.buildCountRequest(req, model)
+	step := pc.newThinkingOffStep(req, model)
+	off := step.value()
+	body, url, err := pc.buildCountRequest(req, model, off)
 	if err != nil {
 		return 0, err
 	}
@@ -59,11 +61,10 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 	ctx, cancel := context.WithTimeout(ctx, pc.requestTimeout())
 	defer cancel()
 	var n int
-	off := pc.thinkingOff(req, model)
 	err = pc.withRetry(ctx, func() (time.Duration, error) {
-		if now := pc.thinkingOff(req, model); now != off {
-			off = now // learned on the previous attempt: rebuild once
-			if body, url, err = pc.buildCountRequest(req, model); err != nil {
+		if now := step.value(); now != off {
+			off = now // the previous attempt's value was rejected: rebuild
+			if body, url, err = pc.buildCountRequest(req, model, off); err != nil {
 				return 0, terminal(err)
 			}
 		}
@@ -71,6 +72,7 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 		if err != nil {
 			return ra, err
 		}
+		step.accepted()
 		v, perr := pc.parseCountResponse(data)
 		if perr != nil {
 			return 0, terminal(&APIError{Provider: pc.cfg.ID, Status: http.StatusOK, Message: perr.Error()})
@@ -78,7 +80,7 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 		n = v
 		return 0, nil
 	}, func(apiErr *APIError) learnAction {
-		if pc.learnThinkingOff(req, model, off, apiErr) {
+		if step.rejected(apiErr) {
 			return learnRetryFree
 		}
 		return learnNone
@@ -89,9 +91,9 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 	return n, nil
 }
 
-func (pc *providerClient) buildCountRequest(req *ChatRequest, model string) ([]byte, string, error) {
+func (pc *providerClient) buildCountRequest(req *ChatRequest, model, thinkingOff string) ([]byte, string, error) {
 	if pc.cfg.Format == FormatAnthropic {
-		full, err := buildAnthropicRequestQ(req, model, false, pc.cfg.Quirks, pc.thinkingOff(req, model))
+		full, err := buildAnthropicRequestQ(req, model, false, pc.cfg.Quirks, thinkingOff)
 		if err != nil {
 			return nil, "", err
 		}

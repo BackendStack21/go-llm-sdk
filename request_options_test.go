@@ -13,7 +13,7 @@ import (
 func buildBody(t *testing.T, f Format, model string, req *ChatRequest) (map[string]any, string) {
 	t.Helper()
 	pc := newProviderClient(ProviderConfig{ID: string(f), Format: f, BaseURL: "https://x", Quirks: Quirks{ReasoningEffort: f == FormatOpenAI}}, nil, nil)
-	b, url, err := pc.buildChatRequest(req, model, false)
+	b, url, err := pc.buildChatRequest(req, model, false, anthropicOffDisabled)
 	if err != nil {
 		t.Fatalf("%s build: %v", f, err)
 	}
@@ -100,7 +100,7 @@ func TestRequestControls_Validation(t *testing.T) {
 		}
 		for _, f := range []Format{FormatOpenAI, FormatAnthropic, FormatGemini} {
 			pc := newProviderClient(ProviderConfig{ID: "x", Format: f, BaseURL: "https://x"}, nil, nil)
-			_, _, err := pc.buildChatRequest(req, "m", false)
+			_, _, err := pc.buildChatRequest(req, "m", false, anthropicOffDisabled)
 			var ce *ConfigError
 			if !errors.As(err, &ce) {
 				t.Errorf("case %d %s: err = %v, want ConfigError", i, f, err)

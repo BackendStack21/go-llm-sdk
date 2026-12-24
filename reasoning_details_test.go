@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -95,6 +96,7 @@ func TestReasoningDetails_StreamAssembly(t *testing.T) {
 		{"text after a signature is a new block", []string{
 			`[{"type":"reasoning.text","text":"a","signature":"s"}]`, `[{"type":"reasoning.text","text":"b"}]`,
 		}, `[{"type":"reasoning.text","text":"a","signature":"s"},{"type":"reasoning.text","text":"b"}]`},
+		{"signature without text", []string{`[{"type":"reasoning.text","signature":"s"}]`}, `[{"type":"reasoning.text","signature":"s"}]`},
 		{"summaries by id, encrypted whole", []string{
 			`[{"type":"reasoning.summary","summary":"a","id":"1"}]`, `[{"type":"reasoning.summary","summary":"b","id":"1"}]`,
 			`[{"type":"reasoning.summary","summary":"c","id":"2"}]`,
@@ -128,19 +130,28 @@ func TestReasoningDetails_StreamAssembly(t *testing.T) {
 	}
 }
 
-// Every fragment of a long stream is folded once.
+// Folding fragments must not copy what was accumulated before: twice the
+// fragments may cost about twice the bytes, not four times.
 func TestReasoningDetails_StreamIsLinear(t *testing.T) {
-	acc := newStreamAccum()
 	var d oaReasoningDetails
 	if err := d.UnmarshalJSON([]byte(`[{"type":"reasoning.text","text":"0123456789","index":0}]`)); err != nil {
 		t.Fatal(err)
 	}
-	const n = 100_000
-	for range n {
-		acc.addReasoningDetails(&d)
+	allocated := func(n int) uint64 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		acc := newStreamAccum()
+		for range n {
+			acc.addReasoningDetails(&d)
+		}
+		runtime.ReadMemStats(&after)
+		if len(acc.details) != 1 || acc.details[0].text.Len() != 10*n {
+			t.Fatalf("entries = %d, text = %d bytes", len(acc.details), acc.details[0].text.Len())
+		}
+		return after.TotalAlloc - before.TotalAlloc
 	}
-	if len(acc.details) != 1 || acc.details[0].text.Len() != 10*n {
-		t.Errorf("entries = %d, text = %d bytes", len(acc.details), acc.details[0].text.Len())
+	if one, two := allocated(20_000), allocated(40_000); two > 3*one {
+		t.Errorf("allocated %d bytes for n fragments, %d for 2n", one, two)
 	}
 }
 

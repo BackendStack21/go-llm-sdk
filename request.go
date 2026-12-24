@@ -2,12 +2,15 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	neturl "net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -136,7 +139,9 @@ const minSecretLen = 8
 const redactedMark = "[redacted]"
 
 // secrets lists the credential values this client sends: the API key, the
-// values of credential-like custom headers and the base URL's userinfo.
+// values of credential-like custom headers and the base URL's userinfo, each
+// also as JSON may escape it. Longest first, so that one secret inside
+// another never leaves the rest of the longer one in clear.
 func (pc *providerClient) secrets() []string {
 	out := []string{pc.cfg.APIKey}
 	for k, v := range pc.cfg.Headers {
@@ -152,7 +157,20 @@ func (pc *providerClient) secrets() []string {
 		out = append(out, u.User.Username(), pass)
 		out = append(out, strings.SplitN(u.User.String(), ":", 2)...) // as escaped in the URL
 	}
-	return out
+	out = slices.DeleteFunc(out, func(s string) bool { return len(s) < minSecretLen })
+	for _, s := range out {
+		html, _ := json.Marshal(s) // escapes & < > as \u0026 …
+		var plain bytes.Buffer
+		enc := json.NewEncoder(&plain)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(s)
+		for _, q := range [][]byte{html, bytes.TrimSpace(plain.Bytes())} {
+			esc := string(q[1 : len(q)-1]) // without the quotes
+			out = append(out, esc, strings.ReplaceAll(esc, "/", `\/`))
+		}
+	}
+	slices.SortFunc(out, func(a, b string) int { return cmp.Or(len(b)-len(a), strings.Compare(a, b)) })
+	return slices.Compact(out)
 }
 
 // credentialHeader reports whether a header name suggests its value is a
@@ -172,9 +190,7 @@ func credentialHeader(name string) bool {
 // through here before it reaches an error.
 func (pc *providerClient) redact(s string) string {
 	for _, k := range pc.secrets() {
-		if len(k) >= minSecretLen {
-			s = strings.ReplaceAll(s, k, redactedMark)
-		}
+		s = strings.ReplaceAll(s, k, redactedMark)
 	}
 	return s
 }

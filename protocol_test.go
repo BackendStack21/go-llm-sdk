@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -103,7 +104,7 @@ func TestAnthropicThinkingDisabled(t *testing.T) {
 			{"plain", []string{"disabled"}, []string{"disabled"}, 0},
 			{"always-on", []string{"disabled", "omitted"}, []string{"omitted"}, 1},
 			{"between", []string{"disabled", "between_tools"}, []string{"between_tools"}, 1},
-			{"neither", []string{"disabled", "between_tools", "omitted"}, []string{"omitted"}, 2},
+			{"neither", []string{"disabled", "between_tools", "omitted"}, []string{"omitted"}, 1},
 		} {
 			learned = nil
 			for i, want := range [][]string{tc.first, tc.second} {
@@ -134,30 +135,76 @@ func TestThinkingTypeRejected(t *testing.T) {
 		`output_config.effort 'xhigh' is not supported when thinking is disabled on this model. Use effort 'high' or below, or enable thinking.`:                false,
 		`thinking.type: "disabled" cannot be combined with effort xhigh`:                                                                                        false,
 		`messages.1.content.0: thinking blocks cannot be modified; disabled in this turn`:                                                                       false,
-		`max_tokens: too large`: false,
+		`max_tokens: too large`:                              false,
+		`thinking: Extra inputs are not permitted`:           true,
+		`This model does not support the thinking parameter`: true,
+		`thinking.type: 'disabled' is not available on this model; lower output_config.effort instead`: true,
+		`tool type computer_20250124 is not supported for model claude-x-thinking`:                     false,
+		`tool x is not available when thinking is disabled`:                                            false,
 	} {
-		if got := thinkingTypeRejected(strings.ToLower(msg), anthropicOffDisabled); got != want {
+		if got := thinkingTypeRejected(strings.ToLower(msg), anthropicOffDisabled, strings.Contains(msg, "effort xhigh")); got != want {
 			t.Errorf("%q = %v, want %v", msg, got, want)
 		}
 	}
 }
 
-func TestLearnThinkingOffIsConcurrencySafe(t *testing.T) {
+// Concurrent calls all find the value the model takes, and it is learned once.
+func TestThinkingOffConcurrentCalls(t *testing.T) {
+	h := &thinkingModelServer{}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c := newTestClient(t, ProviderConfig{ID: "anthropic", Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k"}, srv)
+	c.model = "neither"
+	var events atomic.Int32
+	c.pc.opts.observer = func(LearnEvent) { events.Add(1) }
+	var wg sync.WaitGroup
+	for i := range 30 {
+		wg.Go(func() {
+			if err := runOp(c, []string{"call", "stream", "count"}[i%3], &ChatRequest{Messages: userMsgs(), Thinking: "disabled"}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := events.Load(); n != 1 {
+		t.Errorf("learn events = %d, want 1", n)
+	}
+	h.take()
+	if err := runOp(c, "call", &ChatRequest{Messages: userMsgs(), Thinking: "disabled"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.take(); !reflect.DeepEqual(got, []string{"omitted"}) {
+		t.Errorf("after learning: sent %v", got)
+	}
+}
+
+// The learned value only steps down, and only on success.
+func TestThinkingOffStep(t *testing.T) {
 	pc := newProviderClient(ProviderConfig{ID: "a", Format: FormatAnthropic}, nil, nil)
 	req := &ChatRequest{Model: "m", Thinking: "disabled"}
 	between := &APIError{Status: 400, Message: `thinking: send "between_tools" instead of "disabled"`}
-	// Two requests failed with "disabled" in flight: the second must adopt
-	// what the first learned, not step past it.
-	for range 2 {
-		if !pc.learnThinkingOff(req, "", anthropicOffDisabled, between) {
-			t.Fatal("want an immediate retry")
-		}
-		if got := pc.thinkingOff(req, ""); got != anthropicOffBetweenTools {
-			t.Fatalf("learned %q", got)
+	fast, slow := pc.newThinkingOffStep(req, ""), pc.newThinkingOffStep(req, "")
+	for _, s := range []*thinkingOffStep{fast, slow} {
+		if s.value() != anthropicOffDisabled || !s.rejected(between) || s.value() != anthropicOffBetweenTools {
+			t.Fatalf("step = %+v", s)
 		}
 	}
-	own := &ChatRequest{Model: "m2", Thinking: "disabled", Extra: map[string]any{"thinking": map[string]any{"type": "disabled"}}}
-	if pc.learnThinkingOff(own, "", anthropicOffDisabled, between) {
+	if got := pc.thinkingOff(req, "m"); got != anthropicOffDisabled {
+		t.Errorf("shared before any success: %q", got)
+	}
+	if !fast.rejected(&APIError{Status: 400, Message: "thinking: unknown parameter"}) {
+		t.Fatal("want a second step")
+	}
+	if fast.value() != anthropicOffOmit || fast.rejected(between) {
+		t.Error("omitting the field is the last step")
+	}
+	fast.accepted()
+	slow.accepted() // must not bring between_tools back
+	if got := pc.thinkingOff(req, "m"); got != anthropicOffOmit {
+		t.Errorf("learned %q, want omitted", got)
+	}
+	own := pc.newThinkingOffStep(&ChatRequest{Model: "m2", Thinking: "disabled", Extra: map[string]any{"thinking": map[string]any{"type": "disabled"}}}, "")
+	if own.value(); own.rejected(between) {
 		t.Error("the caller's own thinking object must not teach the SDK")
 	}
 }

@@ -1,0 +1,178 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+// Defects found by an adversarial review: each test failed before its fix.
+
+// Gateways word the rejection of thinking.type "disabled" in many ways; all
+// must end in a request without the field, on every entry point.
+func TestThinkingDisabledOnStrictGateways(t *testing.T) {
+	for _, msg := range []string{
+		"thinking: Extra inputs are not permitted",
+		"This model does not support the thinking parameter",
+		"Unknown parameter: 'thinking'",
+		"thinking.type: 'disabled' is not available on this model; thinking is always on, lower output_config.effort instead",
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var m map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&m)
+			if _, ok := m["thinking"]; ok {
+				w.WriteHeader(400)
+				fmt.Fprintf(w, `{"error":{"type":"invalid_request_error","message":%q}}`, msg)
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/count_tokens") {
+				_, _ = io.WriteString(w, `{"input_tokens":7}`)
+				return
+			}
+			_, _ = io.WriteString(w, m3Reply(FormatAnthropic))
+		}))
+		for _, op := range []string{"call", "stream", "count"} {
+			c := newTestClient(t, ProviderConfig{ID: "gw", Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k"}, srv)
+			if err := runOp(c, op, &ChatRequest{Messages: userMsgs(), Thinking: "disabled"}); err != nil {
+				t.Errorf("%s %q: %v", op, msg, err)
+			}
+		}
+		srv.Close()
+	}
+}
+
+// A 400 that survives without the thinking field was not about it: nothing
+// may be learned, or "disabled" would be ignored until the process restarts.
+func TestUnrelated400DoesNotTeachThinkingOff(t *testing.T) {
+	for msg, wantFirst := range map[string]int{
+		"tool type computer_20250124 is not supported for model claude-x-thinking": 1,
+		"tool x requires thinking": 2, // tried without the field, still refused
+	} {
+		srv, sent := wireServer(t, 400, fmt.Sprintf(`{"error":{"type":"invalid_request_error","message":%q}}`, msg))
+		c := newTestClient(t, ProviderConfig{ID: "anthropic", Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k"}, srv)
+		for _, op := range []string{"call", "stream", "count"} {
+			before := len(sent())
+			if err := runOp(c, op, &ChatRequest{Messages: userMsgs(), Thinking: "disabled"}); err == nil {
+				t.Fatal("want the provider's 400")
+			}
+			got := sent()[before:]
+			if len(got) != wantFirst || got[0]["thinking"] == nil {
+				t.Errorf("%s %q: %d requests, first thinking = %v", op, msg, len(got), got[0]["thinking"])
+			}
+		}
+	}
+}
+
+func TestRedactEscapedAndOverlappingSecrets(t *testing.T) {
+	for _, tc := range []struct{ key, header, text string }{
+		{"abc/def+ghi/jkl==", "", `{"detail":"invalid api key abc\/def+ghi\/jkl=="}`},
+		{"tok&en<secret>12345", "", `{"detail":"invalid api key tok\u0026en\u003csecret\u003e12345"}`},
+		{`quo"te/&key"`, "", `{"detail":"quo\"te\/&key\""}`},
+		{"sk-team01", "sk-team01-9f8e7d6c5b4a", `bad token sk-team01-9f8e7d6c5b4a`},
+	} {
+		pc := newProviderClient(ProviderConfig{ID: "gw", Format: FormatOpenAI, APIKey: tc.key, Headers: map[string]string{"X-Gateway-Token": tc.header}}, nil, nil)
+		got := pc.redact(tc.text)
+		want := map[bool]string{true: `bad token [redacted]`, false: `[redacted]"}`}[tc.header != ""]
+		if !strings.HasSuffix(got, want) || strings.Contains(got, "ghi") || strings.Contains(got, "secret") || strings.Contains(got, "9f8e") {
+			t.Errorf("%q: %s", tc.key, got)
+		}
+	}
+	dummy := newProviderClient(ProviderConfig{ID: "gw", Format: FormatOpenAI, APIKey: "a&b"}, nil, nil)
+	if got := dummy.redact(`a\u0026b`); got != `a\u0026b` {
+		t.Errorf("a short dummy key must stay unmasked in every form: %s", got)
+	}
+}
+
+// Rate limits worded like exhausted plans keep retrying and keep their type.
+func TestRateLimitLookalikes(t *testing.T) {
+	const quota = "You exceeded your current quota, please check your plan and billing details."
+	details := func(id string) string {
+		return `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"` + quota + `","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"` + id + `"}]}]}}`
+	}
+	for _, tc := range []struct {
+		name      string
+		format    Format
+		body      string
+		attempts  int
+		rateLimit bool
+	}{
+		{"reset time in a plain limit", FormatOpenAI, `{"error":{"message":"Too many requests. Your rate limit will reset at 12:00:05 UTC."}}`, 2, true},
+		{"zai rate limit", FormatOpenAI, `{"error":{"code":"1302","message":"Rate limit reached for requests"}}`, 2, true},
+		{"zai plan window", FormatOpenAI, `{"error":{"code":"1316","message":"Usage limit reached for the past 5 hours"}}`, 1, false},
+		{"openai empty balance", FormatOpenAI, `{"error":{"message":"` + quota + `"}}`, 1, false},
+		{"gemini per minute", FormatGemini, details("GenerateRequestsPerMinutePerProjectPerModel-FreeTier"), 2, true},
+		{"gemini per day", FormatGemini, details("GenerateRequestsPerDayPerProjectPerModel-FreeTier"), 1, true},
+		{"gemini odd details", FormatGemini, `{"error":{"status":"RESOURCE_EXHAUSTED","message":"` + quota + `","details":"x"}}`, 2, true},
+	} {
+		srv, sent := wireServer(t, 429, tc.body)
+		c := newTestClient(t, ProviderConfig{ID: "p", Format: tc.format, BaseURL: srv.URL, APIKey: "k"}, srv)
+		c.pc.opts.retry = RetryPolicy{MaxAttempts: 2}
+		_, err := c.Call(context.Background(), &ChatRequest{Messages: userMsgs()})
+		var rl *RateLimitError
+		if n := len(sent()); n != tc.attempts || errors.As(err, &rl) != tc.rateLimit {
+			t.Errorf("%s: %d attempts, err = %T %v", tc.name, n, err, err)
+		}
+	}
+}
+
+// A finish reason that reports a provider failure is an error, not a short
+// answer: retried when nothing was generated, else returned with the partial.
+func TestProviderFailureFinishReasons(t *testing.T) {
+	for _, reason := range []string{"network_error", "insufficient_system_resource", "error"} {
+		for _, stream := range []bool{false, true} {
+			for _, partial := range []string{"", "The answer is"} {
+				name := fmt.Sprintf("%s/stream=%v/partial=%v", reason, stream, partial != "")
+				calls := 0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					calls++
+					content, finish := partial, reason
+					if calls > 1 {
+						content, finish = "ok", "stop"
+					}
+					if !stream {
+						fmt.Fprintf(w, `{"id":"i","choices":[{"message":{"content":%q},"finish_reason":%q}]}`, content, finish)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					if content != "" {
+						fmt.Fprintf(w, "data: {\"id\":\"i\",\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", content)
+					}
+					fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":%q}]}\n\ndata: [DONE]\n\n", finish)
+				}))
+				c := newTestClient(t, ProviderConfig{ID: "zai", Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k"}, srv)
+				var res *ChatResult
+				var err error
+				if req := (&ChatRequest{Messages: userMsgs()}); stream {
+					res, err = c.CallStream(context.Background(), req, func(Delta) error { return nil })
+				} else {
+					res, err = c.Call(context.Background(), req)
+				}
+				srv.Close()
+				switch {
+				case partial == "":
+					if err != nil || calls != 2 || res.Content != "ok" {
+						t.Errorf("%s: calls %d, res %+v, err %v", name, calls, res, err)
+					}
+				case err == nil || !strings.Contains(err.Error(), reason) || calls != 1 || res == nil ||
+					res.Content != partial || res.FinishReason != "" || res.Meta.StopReason != reason:
+					t.Errorf("%s: calls %d, res %+v, err %v", name, calls, res, err)
+				}
+			}
+		}
+	}
+}
+
+// Only Kimi's own API fixes the sampling of its models.
+func TestKimiWeightsElsewhereKeepSampling(t *testing.T) {
+	req := &ChatRequest{Messages: userMsgs(), Temperature: 0.2, TopP: 0.9}
+	oa := buildOpenAIRequest(ProviderConfig{ID: "vllm", Format: FormatOpenAI}, req, "kimi-k2.5", false, true)
+	if oa.Temperature == nil || oa.TopP == nil {
+		t.Error("temperature / top_p dropped on another provider")
+	}
+}

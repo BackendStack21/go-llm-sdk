@@ -399,6 +399,11 @@ type Model struct {
 	Capabilities    []string
 }
 
+// empty reports whether the turn carries nothing the model generated.
+func (r *ChatResult) empty() bool {
+	return r == nil || (r.Content == "" && r.ReasoningContent == "" && r.Refusal == "" && len(r.ToolCalls) == 0)
+}
+
 // AssistantMessage returns the assistant turn to append to the conversation
 // before the next request. It carries every replay field (reasoning,
 // signatures, thinking blocks, tool calls, block order) so tool loops stay

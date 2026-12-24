@@ -79,6 +79,10 @@ type Quirks struct {
 	// thinking.type=disabled outright (GLM-5.3 and 5.4 always reason; the
 	// documented migration is {type: enabled} + reasoning_effort "low").
 	ForceThinking []string
+	// FixedSampling lists model-name prefixes whose temperature and top_p
+	// this provider fixes and rejects (Kimi's own API); the fields are not
+	// sent. Other hosts of the same open weights accept them.
+	FixedSampling []string
 	// NoJSONSchema: the provider accepts response_format json_object but
 	// rejects json_schema (DeepSeek); a json_schema ResponseFormat fails fast
 	// with a ConfigError instead of a provider 400.
@@ -211,8 +215,7 @@ func effortWithin(thinking string, levels []string) string {
 // temperature parameter (only the provider default of 1 is accepted).
 // Matching is model-name-based and provider-agnostic: OpenAI-compatible
 // proxies serving these model IDs enforce the same constraint.
-var temperatureForbiddenModels = []string{"o1", "o3", "o4", "gpt-5", "gpt-6", "kimi-for-coding", "k3",
-	"kimi-k3", "kimi-k2.5", "kimi-k2.6", "kimi-k2.7"}
+var temperatureForbiddenModels = []string{"o1", "o3", "o4", "gpt-5", "gpt-6", "kimi-for-coding", "k3"}
 
 // modelForbidsTemperature reports whether an explicit temperature must be
 // omitted for this model.
@@ -275,6 +278,7 @@ func builtinProviders() []ProviderConfig {
 				MaxCompletionTokens:  true,
 				ThinkingObjectModels: []string{"kimi-k2.5", "kimi-k2.6", "kimi-k2.7"},
 				ForceThinking:        []string{"kimi-k2.7"},
+				FixedSampling:        []string{"kimi-k3", "kimi-k2.5", "kimi-k2.6", "kimi-k2.7"},
 				EffortLevels: map[string][]string{
 					"kimi-k3":         {"low", "high", "max"},
 					"kimi-k3.2-flash": {"low", "medium", "high", "xhigh", "max"},

@@ -32,7 +32,7 @@ var m6bTools = []ToolDef{{Name: "wx", Parameters: json.RawMessage(`{"type":"obje
 // attached so gpt-5.6 routes to /responses.
 func m6bBuild(format Format, model string, msgs ...Message) (map[string]any, string, error) {
 	pc := newProviderClient(ProviderConfig{ID: string(format), Format: format, BaseURL: "https://x"}, nil, nil)
-	b, url, err := pc.buildChatRequest(&ChatRequest{Messages: msgs, Tools: m6bTools}, model, false)
+	b, url, err := pc.buildChatRequest(&ChatRequest{Messages: msgs, Tools: m6bTools}, model, false, anthropicOffDisabled)
 	if err != nil {
 		return nil, url, err
 	}

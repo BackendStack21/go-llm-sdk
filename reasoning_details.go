@@ -129,7 +129,7 @@ func (a *reasoningDetailAccum) continues(f map[string]json.RawMessage, field, te
 func (a *streamAccum) reasoningDetails() json.RawMessage {
 	var d oaReasoningDetails
 	for _, e := range a.details {
-		if e.prose != "" {
+		if _, sent := e.fields[e.prose]; e.prose != "" && (sent || e.text.Len() > 0) {
 			e.fields[e.prose], _ = json.Marshal(e.text.String())
 		}
 		raw, err := json.Marshal(e.fields)
