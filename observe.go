@@ -2,7 +2,9 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	neturl "net/url"
 	"time"
 )
 
@@ -64,16 +66,27 @@ func (pc *providerClient) withAttempts(ctx context.Context, op, model string) co
 func doObserved(ctx context.Context, c *http.Client, req *http.Request) (*http.Response, error) {
 	r := attemptRecFrom(ctx)
 	if r == nil {
-		return c.Do(req)
+		return doHiding(c, req)
 	}
 	t0 := time.Now()
-	resp, err := c.Do(req)
+	resp, err := doHiding(c, req)
 	r.sent = true
 	r.latency = max(time.Since(t0), 1)
 	r.status, r.reqID = 0, ""
 	if resp != nil {
 		r.status = resp.StatusCode
 		r.reqID = parseResponseMeta(resp.Header).RequestID
+	}
+	return resp, err
+}
+
+// doHiding is c.Do with the request URL's userinfo removed from the error:
+// net/http masks the password only, and a token can be the user name.
+func doHiding(c *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := c.Do(req)
+	var ue *neturl.Error
+	if errors.As(err, &ue) {
+		ue.URL = redactURL(ue.URL)
 	}
 	return resp, err
 }

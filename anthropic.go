@@ -278,7 +278,7 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 		out.MaxTokens = anthropicDefaultMaxTokens
 	}
 	for _, t := range req.Tools {
-		schema := t.Parameters
+		schema := t.schema()
 		if len(schema) == 0 {
 			schema = json.RawMessage(`{"type":"object"}`)
 		}
@@ -314,6 +314,7 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 	//     rejects empty and whitespace-only text blocks); the user turns
 	//     around it merge so role alternation still holds.
 	dropped := false
+	inlineSystem := map[int]int{} // index in out.Messages → index in req.Messages
 	appendMsg := func(role string, blocks []anBlock) {
 		if n := len(out.Messages); dropped && role == "user" && n > 0 && out.Messages[n-1].Role == "user" {
 			out.Messages[n-1].Content = append(out.Messages[n-1].Content, blocks...)
@@ -333,15 +334,14 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 				out.System = append(out.System, anSysBlock{Type: "text", Text: m.Content})
 				break
 			}
-			// Merge the run of consecutive system messages.
+			// Merge the run of consecutive system messages. Its position is
+			// checked at the end, on the turns that are really sent.
+			inlineSystem[len(out.Messages)] = i
 			var blocks []anBlock
 			for ; i < len(req.Messages) && req.Messages[i].Role == RoleSystem; i++ {
 				if c := req.Messages[i].Content; c != "" {
 					blocks = append(blocks, anBlock{Type: "text", Text: c})
 				}
-			}
-			if out.Messages[len(out.Messages)-1].Role != "user" || (i < len(req.Messages) && req.Messages[i].Role != RoleAssistant) {
-				return nil, &ConfigError{Msg: fmt.Sprintf("message %d: Anthropic accepts a mid-conversation system message only after a user turn, and either last or before an assistant turn", i-1)}
 			}
 			i-- // outer loop increment
 			appendMsg("system", blocks)
@@ -423,6 +423,11 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 			}
 			i-- // outer loop increment
 			appendMsg("user", results)
+		}
+	}
+	for at, i := range inlineSystem {
+		if out.Messages[at-1].Role != "user" || (at+1 < len(out.Messages) && out.Messages[at+1].Role != "assistant") {
+			return nil, &ConfigError{Msg: fmt.Sprintf("message %d: Anthropic accepts a mid-conversation system message only after a user turn, and either last or before an assistant turn (empty assistant turns are not sent)", i)}
 		}
 	}
 

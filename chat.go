@@ -530,8 +530,14 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 		res, err = pc.parseResponse(data, url, pc.jsonTool(req))
 		res.withHeaderMeta(hdr)
 		return 0, terminal(err)
-	}, func(apiErr *APIError) bool {
-		return pc.learnThinkingOff(req, model, off, apiErr) || pc.learnFromChatError(req, apiErr)
+	}, func(apiErr *APIError) learnAction {
+		switch {
+		case pc.learnThinkingOff(req, model, off, apiErr):
+			return learnRetryFree
+		case pc.learnFromChatError(req, apiErr):
+			return learnRetry
+		}
+		return learnNone
 	})
 	if err != nil {
 		return nil, err
@@ -650,8 +656,9 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 		}
 
 		out := pc.attemptStream(deadlineCtx, url, body, attemptMapper, onDelta, len(req.Tools) > 0, pc.jsonTool(req))
-		if out.apiErr != nil && !out.learnRetry {
-			out.learnRetry = pc.learnThinkingOff(req, model, off, out.apiErr)
+		if out.apiErr != nil && !out.learnRetry && pc.learnThinkingOff(req, model, off, out.apiErr) {
+			out.learnRetry = true
+			n++ // a free retry, see learnRetryFree
 		}
 		switch {
 		case out.bufferedResponse:
@@ -700,6 +707,9 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 			return nil, out.apiErr
 		case out.apiErr != nil:
 			pc.emitAttempt(deadlineCtx, out.apiErr, 0)
+			if out.apiErr.Status == http.StatusTooManyRequests {
+				return nil, unretried429(out.apiErr, attempt+1, out.retryAfter)
+			}
 			return nil, out.apiErr
 		case out.err != nil && permanentError(out.err):
 			// Retrying cannot help (unbuildable request, certificate that
@@ -759,7 +769,7 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 
 	resp, derr := doObserved(ctx, pc.streamHTTP, req)
 	if derr != nil {
-		return streamOutcome{err: derr} // transport error: retryable
+		return streamOutcome{err: pc.redactErr(derr)} // transport error: retryable
 	}
 	defer func() { _ = resp.Body.Close() }()
 

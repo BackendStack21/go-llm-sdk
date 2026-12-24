@@ -24,7 +24,8 @@ const (
 // format's default quirks unless the caller overrides them explicitly.
 type Quirks struct {
 	// ThinkingObject: provider accepts the Anthropic-style top-level
-	// "thinking" object (Anthropic, DeepSeek, Z.ai GLM).
+	// "thinking" object (DeepSeek, Z.ai GLM). The Anthropic format always
+	// uses it, whatever this flag says.
 	ThinkingObject bool
 	// EchoReasoningWithTools: the provider requires the reasoning_content key
 	// on every replayed assistant message while the request carries tools,

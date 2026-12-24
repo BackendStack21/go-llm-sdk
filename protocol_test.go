@@ -78,7 +78,7 @@ func TestAnthropicThinkingDisabled(t *testing.T) {
 		h := &thinkingModelServer{}
 		srv := httptest.NewServer(h)
 		t.Cleanup(srv.Close)
-		c := newTestClient(t, ProviderConfig{ID: "anthropic", Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k", Quirks: Quirks{ThinkingObject: true}}, srv)
+		c := newTestClient(t, ProviderConfig{ID: "anthropic", Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k"}, srv)
 		var learned []LearnKind
 		c.pc.opts.observer = func(ev LearnEvent) { learned = append(learned, ev.Kind) }
 		run := func(model string) error {
@@ -127,10 +127,13 @@ func TestAnthropicThinkingDisabled(t *testing.T) {
 
 func TestThinkingTypeRejected(t *testing.T) {
 	for msg, want := range map[string]bool{
-		`"thinking.type.disabled" is not supported for this model.`:                       true,
-		`thinking is not supported on this model`:                                         true,
-		`thinking.type: "disabled" cannot be combined with effort xhigh`:                  false,
-		`messages.1.content.0: thinking blocks cannot be modified; disabled in this turn`: false,
+		`"thinking.type.disabled" is not supported for this model.`: true,
+		`thinking is not supported on this model`:                   true,
+		`"thinking.type.disabled" is not supported for this model. Use "thinking.type.adaptive" and "output_config.effort" to control thinking.`:                true,
+		`To turn thinking off on this model, send "thinking": {"type": "between_tools"} instead of {"type": "disabled"}. Effort and messages.0 are unaffected.`: true,
+		`output_config.effort 'xhigh' is not supported when thinking is disabled on this model. Use effort 'high' or below, or enable thinking.`:                false,
+		`thinking.type: "disabled" cannot be combined with effort xhigh`:                                                                                        false,
+		`messages.1.content.0: thinking blocks cannot be modified; disabled in this turn`:                                                                       false,
 		`max_tokens: too large`: false,
 	} {
 		if got := thinkingTypeRejected(strings.ToLower(msg), anthropicOffDisabled); got != want {
@@ -140,7 +143,7 @@ func TestThinkingTypeRejected(t *testing.T) {
 }
 
 func TestLearnThinkingOffIsConcurrencySafe(t *testing.T) {
-	pc := newProviderClient(ProviderConfig{ID: "a", Format: FormatAnthropic, Quirks: Quirks{ThinkingObject: true}}, nil, nil)
+	pc := newProviderClient(ProviderConfig{ID: "a", Format: FormatAnthropic}, nil, nil)
 	req := &ChatRequest{Model: "m", Thinking: "disabled"}
 	between := &APIError{Status: 400, Message: `thinking: send "between_tools" instead of "disabled"`}
 	// Two requests failed with "disabled" in flight: the second must adopt

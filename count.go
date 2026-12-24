@@ -45,6 +45,12 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 	if herr != nil {
 		return 0, herr
 	}
+	if req.Extra != nil {
+		// Extra is not sent, so it must not steer the fallbacks either.
+		r := *req
+		r.Extra = nil
+		req = &r
+	}
 	body, url, err := pc.buildCountRequest(req, model)
 	if err != nil {
 		return 0, err
@@ -71,7 +77,12 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 		}
 		n = v
 		return 0, nil
-	}, func(apiErr *APIError) bool { return pc.learnThinkingOff(req, model, off, apiErr) })
+	}, func(apiErr *APIError) learnAction {
+		if pc.learnThinkingOff(req, model, off, apiErr) {
+			return learnRetryFree
+		}
+		return learnNone
+	})
 	if err != nil {
 		return 0, err
 	}

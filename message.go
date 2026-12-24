@@ -180,12 +180,22 @@ type ToolDef struct {
 	Parameters  json.RawMessage
 	// Strict asks the provider to hold the arguments to Parameters (OpenAI
 	// chat and Responses, Anthropic). It restricts the accepted JSON Schema
-	// subset; Gemini ignores it.
+	// subset; Gemini ignores it. Without Parameters a closed empty object
+	// is sent, which strict mode requires.
 	Strict bool
 	// Cache marks this tool for Anthropic prompt caching. Set it on the
 	// last tool so the catalog is a stable prefix independent of later
 	// system rows. OpenAI-format serializers ignore it.
 	Cache bool
+}
+
+// schema is Parameters, or for a strict tool without any the closed empty
+// object that strict mode insists on.
+func (t ToolDef) schema() json.RawMessage {
+	if t.Strict && len(t.Parameters) == 0 {
+		return json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
+	}
+	return t.Parameters
 }
 
 // Usage reports token accounting with one meaning on every format. Fields

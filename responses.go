@@ -199,7 +199,7 @@ func buildResponsesRequest(req *ChatRequest, model string, stream bool) rsReques
 			Type:        "function",
 			Name:        t.Name,
 			Description: t.Description,
-			Parameters:  t.Parameters,
+			Parameters:  t.schema(),
 			Strict:      t.Strict,
 		})
 	}

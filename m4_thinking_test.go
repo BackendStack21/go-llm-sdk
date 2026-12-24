@@ -56,7 +56,7 @@ func TestM4_AdaptivePresetsOnWire(t *testing.T) {
 		{"xhigh", true, "xhigh"},
 		{"max", true, "max"},
 		{"", false, ""},
-		{"disabled", false, ""},
+		{"disabled", true, ""},
 	}
 	for _, tc := range cases {
 		t.Run("level="+tc.level, func(t *testing.T) {
@@ -65,7 +65,11 @@ func TestM4_AdaptivePresetsOnWire(t *testing.T) {
 			if has != tc.wantThink {
 				t.Fatalf("thinking present = %v, want %v (%v)", has, tc.wantThink, m["thinking"])
 			}
-			if has {
+			if tc.level == "disabled" {
+				if len(th) != 1 || th["type"] != "disabled" {
+					t.Errorf("thinking = %v, want exactly {type:disabled}", th)
+				}
+			} else if has {
 				if len(th) != 2 || th["type"] != "adaptive" || th["display"] != "summarized" {
 					t.Errorf("thinking = %v, want exactly {type:adaptive display:summarized}", th)
 				}
@@ -100,8 +104,9 @@ func TestM4_ExplicitBudgetKeepsLegacyPath(t *testing.T) {
 	// ThinkingBudget with thinking off is ignored.
 	for _, level := range []string{"", "disabled"} {
 		m := anthropicWireBody(t, &ChatRequest{Messages: userMsgs(), Thinking: level, ThinkingBudget: 4000}, "claude-any")
-		if _, ok := m["thinking"]; ok {
-			t.Errorf("level %q: thinking must be absent, got %v", level, m["thinking"])
+		th, _ := m["thinking"].(map[string]any)
+		if _, ok := th["budget_tokens"]; ok || (level == "") != (th == nil) {
+			t.Errorf("level %q: the budget must be ignored, got %v", level, m["thinking"])
 		}
 	}
 	// Existing ConfigErrors still fire.

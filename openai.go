@@ -235,7 +235,7 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 	out.Messages = msgs
 
 	for _, t := range req.Tools {
-		fn, _ := json.Marshal(oaToolFn{Name: t.Name, Description: t.Description, Parameters: t.Parameters, Strict: t.Strict})
+		fn, _ := json.Marshal(oaToolFn{Name: t.Name, Description: t.Description, Parameters: t.schema(), Strict: t.Strict})
 		out.Tools = append(out.Tools, oaToolDef{Type: "function", Function: fn})
 	}
 

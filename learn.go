@@ -94,10 +94,10 @@ func (pc *providerClient) notifyLearned(kind LearnKind, apiErr *APIError) {
 }
 
 // thinkingOff is the thinking.type sent for a request with Thinking
-// "disabled" on an Anthropic endpoint that takes the field; anthropicOffOmit
-// for every other request.
+// "disabled" on an Anthropic-format endpoint; anthropicOffOmit for every
+// other request. No quirk gates it, as none gates adaptive thinking.
 func (pc *providerClient) thinkingOff(req *ChatRequest, model string) string {
-	if pc.cfg.Format != FormatAnthropic || !pc.cfg.Quirks.ThinkingObject || req == nil || req.Thinking != "disabled" {
+	if pc.cfg.Format != FormatAnthropic || req == nil || req.Thinking != "disabled" {
 		return anthropicOffOmit
 	}
 	if model == "" {
@@ -114,6 +114,14 @@ func (pc *providerClient) thinkingOff(req *ChatRequest, model string) string {
 // messages, or about combining the value with an effort level, says nothing
 // about the model and must surface instead.
 func thinkingTypeRejected(msg, sent string) bool {
+	// The two wordings Anthropic documents. Both go on with advice that may
+	// mention effort, so they are matched before the exclusions.
+	if strings.Contains(msg, "thinking.type."+sent) && strings.Contains(msg, "not supported for this model") {
+		return true
+	}
+	if sent == anthropicOffDisabled && strings.Contains(msg, "to turn thinking off on this model") {
+		return true
+	}
 	if !strings.Contains(msg, "thinking") || strings.Contains(msg, "messages.") || strings.Contains(msg, "effort") {
 		return false
 	}

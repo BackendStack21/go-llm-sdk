@@ -204,22 +204,41 @@ func terminal(err error) error {
 	return &terminalError{err: err}
 }
 
+// learnAction is what a learn-once hook asks of the retry ladder.
+type learnAction int
+
+const (
+	learnNone      learnAction = iota // nothing learned: the error stands
+	learnRetry                        // retry at once, within the attempt budget
+	learnRetryFree                    // retry at once, without using up an attempt
+)
+
+// unretried429 is the final error for a 429 that must not be retried.
+// Exhausted billing is no rate limit; any other 429 keeps its type and the
+// server's delay, so the caller can plan the retry.
+func unretried429(e *APIError, attempts int, ra time.Duration) error {
+	if billingExhausted(e) {
+		return e
+	}
+	return &RateLimitError{APIError: *e, Attempts: attempts, RetryAfter: ra}
+}
+
 // withRetry runs op under the client's retry policy — the single buffered
 // ladder shared by chat, speech, transcription and embeddings. op returns
 // the Retry-After hint alongside its error. learn, when non-nil, is offered
-// every non-retryable *APIError and reports whether a learn-once fallback
-// was engaged, in which case the request is retried immediately.
+// every non-retryable *APIError and may ask for an immediate retry.
 //
 // Classification: 429 billing exhaustion fails fast; other 429s back off
-// and surface as *RateLimitError when the ladder or the context ends;
+// and surface as *RateLimitError when the ladder or the context ends, or at
+// once when the server says not to retry;
 // retryable statuses and transport errors back off; anything else (and any
 // terminal error) is returned as is.
-func (pc *providerClient) withRetry(ctx context.Context, op func() (time.Duration, error), learn func(*APIError) bool) error {
+func (pc *providerClient) withRetry(ctx context.Context, op func() (time.Duration, error), learn func(*APIError) learnAction) error {
 	return pc.withRetryN(ctx, pc.opts.retry.attempts(), op, learn)
 }
 
 // withRetryN is withRetry with an explicit attempt budget (n >= 1).
-func (pc *providerClient) withRetryN(ctx context.Context, n int, op func() (time.Duration, error), learn func(*APIError) bool) error {
+func (pc *providerClient) withRetryN(ctx context.Context, n int, op func() (time.Duration, error), learn func(*APIError) learnAction) error {
 	var (
 		rateErr *APIError // last 429
 		rateRA  time.Duration
@@ -243,6 +262,7 @@ func (pc *providerClient) withRetryN(ctx context.Context, n int, op func() (time
 			return err // the request cannot be built: retrying cannot help
 		}
 		last := attempt == n-1
+		action := learnNone
 		var apiErr *APIError
 		if !errors.As(err, &apiErr) {
 			// Transport error — retryable.
@@ -273,7 +293,7 @@ func (pc *providerClient) withRetryN(ctx context.Context, n int, op func() (time
 			if !apiErr.Retryable {
 				// Permanent: exhausted billing, or x-should-retry: false.
 				pc.emitAttempt(ctx, apiErr, 0)
-				return apiErr
+				return unretried429(apiErr, attempt+1, ra)
 			}
 			rateErr, rateRA = apiErr, ra
 			if !last {
@@ -294,9 +314,16 @@ func (pc *providerClient) withRetryN(ctx context.Context, n int, op func() (time
 				return withBudgetCause(ctx, apiErr)
 			}
 			continue
-		case learn != nil && learn(apiErr):
+		case learn != nil:
+			action = learn(apiErr)
+		}
+		if action != learnNone {
 			// Learn-once fallback engaged: retry immediately.
 			pc.emitAttempt(ctx, apiErr, 0)
+			if action == learnRetryFree {
+				n++
+				continue
+			}
 			if !last {
 				continue
 			}

@@ -81,7 +81,7 @@ func (pc *providerClient) exchange(ctx context.Context, client *http.Client, x h
 	}
 	resp, err := doObserved(ctx, client, req)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, pc.redactErr(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -128,14 +128,15 @@ func retryHint(h http.Header, now time.Time) time.Duration {
 
 // ── secrets ──────────────────────────────────────────────────────────────
 
-// minSecretLen is the shortest value masked in error text: masking a
-// one-letter test key would shred every message that contains the letter.
+// minSecretLen is the shortest value masked in error text. Masking a dummy
+// key ("k", "none", "EMPTY") would shred messages, and with them the
+// learn-once fallbacks that read them.
 const minSecretLen = 8
 
 const redactedMark = "[redacted]"
 
-// secrets lists the credential values this client sends: the API key and
-// the values of credential-like custom headers.
+// secrets lists the credential values this client sends: the API key, the
+// values of credential-like custom headers and the base URL's userinfo.
 func (pc *providerClient) secrets() []string {
 	out := []string{pc.cfg.APIKey}
 	for k, v := range pc.cfg.Headers {
@@ -145,6 +146,11 @@ func (pc *providerClient) secrets() []string {
 				out = append(out, tok) // "Bearer <token>"
 			}
 		}
+	}
+	if u, err := neturl.Parse(pc.cfg.BaseURL); err == nil && u.User != nil {
+		pass, _ := u.User.Password()
+		out = append(out, u.User.Username(), pass)
+		out = append(out, strings.SplitN(u.User.String(), ":", 2)...) // as escaped in the URL
 	}
 	return out
 }
