@@ -878,9 +878,11 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 	rd := newSSEReader(resp.Body)
 	ctype := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	declared := isEventStream(ctype)
-	idle := pc.idleTimeout()
-	if ctype != "" && !declared {
-		idle = 0 // a declared buffered response is silent while it generates
+	idle := time.Duration(0)
+	if declared {
+		// Any other response may be a buffered one, silent while it
+		// generates: cutting it off would lose it and bill a second one.
+		idle = pc.idleTimeout()
 	}
 	sse, sniffErr := sniffStream(rd, resp.Body, idle)
 	if errors.Is(sniffErr, ErrIdleTimeout) {

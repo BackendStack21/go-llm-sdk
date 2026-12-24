@@ -715,7 +715,7 @@ func isErrorEnvelope(body []byte) bool {
 	var env struct {
 		Error *oaErrorBody `json:"error"`
 	}
-	return json.Unmarshal(body, &env) == nil && env.Error != nil &&
+	return json.Unmarshal(body, &env) == nil && env.Error != nil && env.Error.Code != float64(0) &&
 		(env.Error.Message != "" || env.Error.Type != "" || env.Error.Code != nil)
 }
 

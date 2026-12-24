@@ -151,6 +151,9 @@ func thinkingTypeRejected(msg, sent, model string, extra map[string]any, custom 
 			rest = strings.ReplaceAll(rest, p+strings.ToLower(model), "")
 		}
 	}
+	if strings.Contains(rest, "thinking.type") {
+		rest = strings.ReplaceAll(rest, "must be", "") // names the values it takes
+	}
 	if needsThinking.MatchString(rest) {
 		return false
 	}

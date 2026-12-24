@@ -152,6 +152,7 @@ func TestThinkingTypeRejected(t *testing.T) {
 		`#/thinking/type: disabled is not a valid enum value, please reformat your input`:                                  true,
 		`thinking.type 'disabled' is not supported with claude-opus-5-5`:                                                   true,
 		`Thinking cannot be disabled when using claude-opus-5-5`:                                                           true,
+		`Invalid value for thinking.type: must be enabled or adaptive`:                                                     true,
 		`Extended thinking is required for this model`:                                                                     true,
 		`clear_thinking_20251015 strategy is not supported: thinking must be on`:                                           false,
 		`tool x is not available when thinking is disabled`:                                                                false,

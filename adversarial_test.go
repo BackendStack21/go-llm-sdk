@@ -373,7 +373,8 @@ func TestErrorEnvelopeAt200(t *testing.T) {
 		}
 		srv.Close()
 	}
-	if isErrorEnvelope([]byte(`{"text":"hi","error":null}`)) || isErrorEnvelope([]byte(`{"error":""}`)) {
+	if isErrorEnvelope([]byte(`{"text":"hi","error":null}`)) || isErrorEnvelope([]byte(`{"error":""}`)) ||
+		isErrorEnvelope([]byte(`{"data":[],"error":{"code":0,"message":"success"}}`)) {
 		t.Error("an empty error field is no error")
 	}
 }
@@ -416,10 +417,12 @@ func TestStreamFraming(t *testing.T) {
 		err         string
 	}{
 		{"many blank lines first", "", send(strings.Repeat("\n", 300) + sse), 1, false, ""},
-		{"silence, unlabelled", "", stall(""), 2, false, ""},
-		{"silence after a blank line", "", stall("\n\n"), 2, false, ""},
 		{"silence, labelled", "text/event-stream", stall(""), 2, false, ""},
-		{"keepalive blank lines", "", slow, 1, false, ""},
+		{"silence after a blank line", "text/event-stream", stall("\n\n"), 2, false, ""},
+		{"keepalive blank lines", "text/event-stream", slow, 1, false, ""},
+		// Possibly a buffered reply still being generated: cutting it off
+		// would lose it and pay for another.
+		{"unlabelled JSON may be silent", "", slowJSON, 1, true, ""},
 		{"declared JSON may be silent", "application/json", slowJSON, 1, true, ""},
 		{"JSON labelled as a stream", "text/event-stream", send(m3Reply(FormatOpenAI)), 1, false, ""},
 		{"error labelled as a stream", "text/event-stream", send(`{"error":{"message":"model overloaded"}}`), 1, false, "model overloaded"},
