@@ -876,13 +876,23 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 	// mislabels it, the body's own framing does (SSE can never be mistaken for
 	// a JSON document, nor the reverse).
 	rd := newSSEReader(resp.Body)
-	ctype := resp.Header.Get("Content-Type")
-	sse := isEventStream(ctype)
-	var sniffErr error
-	if !sse {
-		sse, sniffErr = sniffSSE(rd)
+	ctype := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	declared := isEventStream(ctype)
+	idle := pc.idleTimeout()
+	if ctype != "" && !declared {
+		idle = 0 // a declared buffered response is silent while it generates
 	}
-	if !sse && (sniffErr == nil || strings.TrimSpace(ctype) != "") {
+	sse, sniffErr := sniffStream(rd, resp.Body, idle)
+	if errors.Is(sniffErr, ErrIdleTimeout) {
+		return streamOutcome{err: sniffErr} // nothing received: retryable
+	}
+	if declared {
+		// Only a JSON object overrules the declared type; anything else,
+		// a read error included, is the SSE parser's to judge.
+		first, _ := rd.Peek(1)
+		sse = sniffErr != nil || string(first) != "{"
+		sniffErr = nil
+	} else if !sse && (sniffErr == nil || ctype != "") {
 		// Learn buffered mode for later requests: the provider declared
 		// another type, or the body itself is not SSE. A response with no
 		// Content-Type whose body ended or failed before a decisive byte

@@ -151,6 +151,11 @@ func (pc *providerClient) transcribe(ctx context.Context, model string, req Tran
 			return ra, err
 		}
 		r, perr := parseTranscribeBody(data, req.Format)
+		if (r == nil || r.Text == "" || r.Text == string(data)) && isErrorEnvelope(data) {
+			// An error envelope at 200 is neither an empty transcription
+			// nor the text of one.
+			return 0, terminal(pc.httpError(http.StatusOK, data))
+		}
 		if perr != nil {
 			// 2xx with an undecodable body is a provider protocol
 			// failure — surface it through the typed error taxonomy

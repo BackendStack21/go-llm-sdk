@@ -39,48 +39,81 @@ const sseBOM = "\xef\xbb\xbf"
 // sseFieldPrefixes are the field names that can open an SSE stream.
 var sseFieldPrefixes = []string{"data:", "event:", "id:", "retry:"}
 
-// sniffSSE reports whether a 2xx body that was not labelled
-// text/event-stream is SSE framing anyway (gateways that drop or rewrite the
-// Content-Type). It peeks without consuming: after an optional BOM and
-// blank lines, an SSE stream opens with a comment (':') or a field name,
-// none of which can begin a JSON document. Anything else — JSON included —
-// is not SSE.
+// sniffSSE reports whether a 2xx body is SSE framing (gateways drop or
+// rewrite the Content-Type). It consumes only an optional BOM and leading
+// whitespace, which neither SSE nor JSON gives a meaning; after those an SSE
+// stream opens with a comment (':') or a field name, none of which can begin
+// a JSON document. Anything else — JSON included — is not SSE. alive, when
+// non-nil, is called as whitespace arrives (servers send it as a keepalive).
 //
 // A non-nil error means the body ended (io.EOF) or failed before a decisive
 // byte arrived: nothing was learned about the body, and the error is the
 // read's own — a cancellation or deadline keeps its identity, which a second
 // read of the dead body would not return.
-func sniffSSE(br *bufio.Reader) (bool, error) {
-	const maxSniff = 256
-	for n := 1; n <= maxSniff; n++ {
+func sniffSSE(br *bufio.Reader, alive func()) (bool, error) {
+	for n := 1; n <= len(sseBOM); n++ {
 		s, err := br.Peek(n)
-		if len(s) < len(sseBOM) && strings.HasPrefix(sseBOM, string(s)) {
-			if err != nil {
-				return false, err // ended empty or inside a BOM: undecided
-			}
-			continue // possibly a partial BOM
+		if !strings.HasPrefix(sseBOM, string(s)) {
+			break
 		}
-		s = bytes.TrimLeft(bytes.TrimPrefix(s, []byte(sseBOM)), " \t\r\n")
-		if len(s) > 0 {
-			if s[0] == ':' {
+		if err != nil {
+			return false, err // ended empty or inside a BOM: undecided
+		}
+		if n == len(sseBOM) {
+			_, _ = br.Discard(n)
+		}
+	}
+	for {
+		s, err := br.Peek(1)
+		if err != nil {
+			return false, err
+		}
+		if !strings.Contains(" \t\r\n", string(s)) {
+			break
+		}
+		_, _ = br.Discard(1)
+		if alive != nil && br.Buffered() == 0 {
+			alive()
+		}
+	}
+	for n := 1; ; n++ {
+		s, err := br.Peek(n)
+		if s[0] == ':' {
+			return true, nil
+		}
+		partial := false
+		for _, f := range sseFieldPrefixes {
+			if string(s) == f {
 				return true, nil
 			}
-			partial := false
-			for _, f := range sseFieldPrefixes {
-				if bytes.HasPrefix(s, []byte(f)) {
-					return true, nil
-				}
-				partial = partial || strings.HasPrefix(f, string(s))
-			}
-			if !partial {
-				return false, nil
-			}
+			partial = partial || strings.HasPrefix(f, string(s))
+		}
+		if !partial {
+			return false, nil
 		}
 		if err != nil {
 			return false, err
 		}
 	}
-	return false, nil // nothing decisive within the window: not guessed
+}
+
+// sniffStream runs sniffSSE under the idle watchdog (idle <= 0 disables it):
+// a body that stays silent for idle before its first decisive byte is closed
+// and reported as ErrIdleTimeout.
+func sniffStream(br *bufio.Reader, body io.Closer, idle time.Duration) (bool, error) {
+	if idle <= 0 {
+		return sniffSSE(br, nil)
+	}
+	timer := time.AfterFunc(idle, func() { _ = body.Close() })
+	sse, err := sniffSSE(br, func() {
+		if timer.Stop() { // never re-arm a watchdog that fired
+			timer.Reset(idle)
+		}
+	})
+	if !timer.Stop() {
+		return false, ErrIdleTimeout
+	}
+	return sse, err
 }
 
 type sseItemKind byte

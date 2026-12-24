@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Defects found by an adversarial review: each test failed before its fix.
@@ -190,6 +191,8 @@ func TestThinkingConflictIsNotSwallowed(t *testing.T) {
 		{"context_management.edits.0: clear_thinking_20251015 requires `thinking` to be enabled or adaptive", "context_management"},
 		{"output_config.task_budget cannot be used when thinking is turned off; set thinking to adaptive", "output_config"},
 		{"thinking.type disabled is not supported by shiny_feature", "shiny_feature"},
+		{"Invalid beta: thinking must be adaptive for interleaved thinking", "context_management"},
+		{"shiny edits not supported, thinking off", "context_management"},
 	} {
 		var sent []any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -230,6 +233,8 @@ func TestFailedFinishShapes(t *testing.T) {
 			[]string{`{"choices":[{"delta":{"content":"The answer is"},` + detail + `}]}`, `{"choices":[],` + usage + `}`, "[DONE]"}, "The answer is", 1},
 		{"nothing generated", `{"choices":[{"message":{"content":""},` + detail + `}]}`,
 			[]string{`{"choices":[{"delta":{},` + detail + `}]}`, "[DONE]"}, "", 2},
+		{"a second finish reason", "",
+			[]string{`{"choices":[{"delta":{"content":"The"},` + detail + `}]}`, `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, "[DONE]"}, "The", 1},
 		{"broken off after the failure", "",
 			[]string{`{"choices":[{"delta":{"content":"The"},` + detail + `}]}`, `{broken`}, "The", 1},
 	} {
@@ -309,5 +314,139 @@ func TestResponsesLayoutIgnoresReorderedTerminal(t *testing.T) {
 	}
 	if got := run(think("E2"), a, call, think("E1"), b); got != nil {
 		t.Errorf("reasoning swapped: layout = %v", got)
+	}
+}
+
+// The caller's own beta header may be what the 400 is about; a message that
+// plainly names the field first still falls back.
+func TestThinkingOffWithCallerBeta(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"shiny edits not supported, thinking off":  false,
+		"thinking: Extra inputs are not permitted": true,
+		"Unknown parameter: 'thinking'":            true,
+	} {
+		pc := newProviderClient(ProviderConfig{ID: "a", Format: FormatAnthropic}, nil, nil)
+		s := pc.newThinkingOffStep(&ChatRequest{Thinking: "disabled", Headers: map[string]string{"Anthropic-Beta": "x"}}, "m")
+		s.value()
+		if got := s.rejected(&APIError{Status: 400, Message: msg}); got != want {
+			t.Errorf("%q = %v, want %v", msg, got, want)
+		}
+	}
+}
+
+// An error envelope sent with status 200 is an error on every entry point,
+// whatever its Content-Type says, and an empty model list from one is not
+// cached.
+func TestErrorEnvelopeAt200(t *testing.T) {
+	for _, ct := range []string{"application/json", "Application/JSON; charset=utf-8", "application/problem+json", "text/plain", ""} {
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			w.Header()["Content-Type"] = []string{ct}
+			if ct == "" {
+				w.Header()["Content-Type"] = nil
+			}
+			_, _ = io.WriteString(w, `{"error":{"message":"no such voice for sk-secret-1234"}}`)
+		}))
+		s := newTestSDK(t, ProviderConfig{ID: "p", Format: FormatOpenAI, APIKey: "sk-secret-1234"}, srv)
+		ctx := context.Background()
+		p, err := s.Provider("p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for op, run := range map[string]func() error{
+			"speak":      func() error { _, err := s.Speak(ctx, "p", "m", SpeakRequest{Text: "x", Voice: "v"}); return err },
+			"transcribe": func() error { _, err := s.Transcribe(ctx, "p", "m", TranscribeRequest{Audio: []byte("a")}); return err },
+			"transcribe text": func() error {
+				_, err := s.Transcribe(ctx, "p", "m", TranscribeRequest{Audio: []byte("a"), Format: "text"})
+				return err
+			},
+			"models":       func() error { _, err := p.ListModels(ctx); return err },
+			"models again": func() error { _, err := p.ListModels(ctx); return err },
+		} {
+			before := calls
+			err := run()
+			var ae *APIError
+			if !errors.As(err, &ae) || !strings.Contains(ae.Message, "no such voice") || strings.Contains(err.Error(), "sk-secret") || calls != before+1 {
+				t.Errorf("%s, type %q: %d requests, err = %v", op, ct, calls-before, err)
+			}
+		}
+		srv.Close()
+	}
+	if isErrorEnvelope([]byte(`{"text":"hi","error":null}`)) || isErrorEnvelope([]byte(`{"error":""}`)) {
+		t.Error("an empty error field is no error")
+	}
+}
+
+// Bodies whose label and framing disagree, and silence before the first byte.
+func TestStreamFraming(t *testing.T) {
+	const sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+	stall := func(lead string) func(http.ResponseWriter, *http.Request, int) {
+		return func(w http.ResponseWriter, r *http.Request, n int) {
+			_, _ = io.WriteString(w, lead)
+			w.(http.Flusher).Flush()
+			if n == 1 {
+				<-r.Context().Done()
+				return
+			}
+			_, _ = io.WriteString(w, sse)
+		}
+	}
+	send := func(s string) func(http.ResponseWriter, *http.Request, int) {
+		return func(w http.ResponseWriter, _ *http.Request, _ int) { _, _ = io.WriteString(w, s) }
+	}
+	slow := func(w http.ResponseWriter, _ *http.Request, _ int) {
+		for range 6 { // keepalives outlast the idle limit
+			_, _ = io.WriteString(w, "\n")
+			w.(http.Flusher).Flush()
+			time.Sleep(50 * time.Millisecond)
+		}
+		_, _ = io.WriteString(w, sse)
+	}
+	slowJSON := func(w http.ResponseWriter, _ *http.Request, _ int) {
+		w.(http.Flusher).Flush()
+		time.Sleep(300 * time.Millisecond)
+		_, _ = io.WriteString(w, m3Reply(FormatOpenAI))
+	}
+	for _, tc := range []struct {
+		name, ctype string
+		body        func(http.ResponseWriter, *http.Request, int)
+		calls       int
+		learned     bool
+		err         string
+	}{
+		{"many blank lines first", "", send(strings.Repeat("\n", 300) + sse), 1, false, ""},
+		{"silence, unlabelled", "", stall(""), 2, false, ""},
+		{"silence after a blank line", "", stall("\n\n"), 2, false, ""},
+		{"silence, labelled", "text/event-stream", stall(""), 2, false, ""},
+		{"keepalive blank lines", "", slow, 1, false, ""},
+		{"declared JSON may be silent", "application/json", slowJSON, 1, true, ""},
+		{"JSON labelled as a stream", "text/event-stream", send(m3Reply(FormatOpenAI)), 1, false, ""},
+		{"error labelled as a stream", "text/event-stream", send(`{"error":{"message":"model overloaded"}}`), 1, false, "model overloaded"},
+	} {
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.Header()["Content-Type"] = []string{tc.ctype}
+			if tc.ctype == "" {
+				w.Header()["Content-Type"] = nil
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			tc.body(w, r, calls)
+		}))
+		c := newTestClient(t, ProviderConfig{ID: "p", Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "k"}, srv)
+		c.pc.opts.idle = 150 * time.Millisecond
+		res, err := c.CallStream(context.Background(), &ChatRequest{Messages: userMsgs()}, func(Delta) error { return nil })
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%s: err = %v", tc.name, err)
+			}
+		} else if err != nil || res.Content != "ok" {
+			t.Errorf("%s: res = %+v, err = %v", tc.name, res, err)
+		}
+		if calls != tc.calls || c.pc.learn.forceBuffered.Load() != tc.learned {
+			t.Errorf("%s: %d requests, buffered learned = %v", tc.name, calls, c.pc.learn.forceBuffered.Load())
+		}
+		srv.Close()
 	}
 }

@@ -122,7 +122,7 @@ func (pc *providerClient) speak(ctx context.Context, model string, req SpeakRequ
 				})
 			}
 			data, ctype = audio, mime
-		} else if strings.HasPrefix(strings.TrimSpace(ctype), "application/json") {
+		} else if isJSONType(ctype) || isErrorEnvelope(data) {
 			// OpenAI-compatible gateways sometimes answer 2xx with a
 			// JSON error envelope. Never hand JSON bytes back as
 			// audio: parse the envelope through the shared httpError
@@ -141,6 +141,14 @@ func (pc *providerClient) speak(ctx context.Context, model string, req SpeakRequ
 		return nil, err
 	}
 	return res, nil
+}
+
+// isJSONType reports whether a Content-Type names JSON (application/json or a
+// +json type such as application/problem+json).
+func isJSONType(ctype string) bool {
+	t, _, _ := strings.Cut(strings.ToLower(ctype), ";")
+	t = strings.TrimSpace(t)
+	return t == "application/json" || strings.HasSuffix(t, "+json")
 }
 
 // resolveAudioMIME prefers the provider's Content-Type; when absent it

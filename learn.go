@@ -112,10 +112,13 @@ var (
 	// model or tool name such as "claude-x-thinking" is not it.
 	thinkingParam = regexp.MustCompile(`(?:^|[^a-z0-9_-])thinking(?:[^a-z0-9_-]|$)`)
 	// paramRefused is how servers say that a field or its value is not taken.
-	paramRefused = regexp.MustCompile(`not support|unsupported|not (?:permitted|allowed|accept|available|valid|recognized)|unknown|unrecognized|unexpected|invalid|input should be|must be one of|always on|(?:cannot|can't) be (?:disabled|turned off)|between_tools`)
+	paramRefused = regexp.MustCompile(`not support|unsupported|not (?:permitted|allowed|accept|available|valid|recognized)|unknown|unrecognized|unexpected|invalid|input should be|must be one of|always on|does not match any|not a valid|required for this model|(?:cannot|can't) be (?:disabled|turned off)|between_tools`)
 	// needsThinking marks a conflict between thinking being off and something
 	// else in the request: the caller's to resolve, never by thinking anyway.
-	needsThinking = regexp.MustCompile(`\b(?:requires?|needs?|with|without|when|while|if|unless|combined?|together|conflicts?|incompatible|to use|enable|thinking blocks?|thinking is (?:disabled|off))\b`)
+	needsThinking = regexp.MustCompile(`\b(?:requires?|needs?|with|without|when|while|if|unless|combined?|together|conflicts?|incompatible|to use|enable|must be (?:on|enabled|adaptive)|thinking blocks?|thinking is (?:disabled|off))\b`)
+	// fieldFirst matches what may stand before "thinking" when it is plainly
+	// the subject: nothing, or "Unknown parameter:" and the like.
+	fieldFirst = regexp.MustCompile(`^[^a-z]*(?:(?:unknown|unsupported|unrecognized|unexpected|invalid) (?:parameter|field|argument|key)s?[^a-z]*)?$`)
 	// otherField is a request field; named ahead of thinking, it is what the
 	// message is about.
 	otherField = regexp.MustCompile(`\b(?:messages|system|tools|tool_choice|output_config|context_management|betas|container|mcp_servers|max_tokens|temperature|top_p|top_k|stop_sequences|metadata)\b`)
@@ -125,8 +128,9 @@ var (
 // the thinking.type value itself. Gateways word that freely, but a message
 // that reads as a conflict with another part of the request must not match:
 // dropping the field would hide the caller's error and turn thinking on. In
-// doubt the error stands.
-func thinkingTypeRejected(msg, sent string, extra map[string]any) bool {
+// doubt the error stands, and more so when the request carries fields or beta
+// headers of the caller's own (custom), which may be the real subject.
+func thinkingTypeRejected(msg, sent, model string, extra map[string]any, custom bool) bool {
 	// The two wordings Anthropic documents go on with advice that may
 	// mention effort or messages: matched before the exclusions.
 	if strings.Contains(msg, "thinking.type."+sent) && strings.Contains(msg, "not supported for this model") {
@@ -137,7 +141,17 @@ func thinkingTypeRejected(msg, sent string, extra map[string]any) bool {
 	}
 	at := thinkingParam.FindStringIndex(msg)
 	if at == nil || !paramRefused.MatchString(msg) || otherField.MatchString(msg[:at[0]]) ||
-		needsThinking.MatchString(strings.ReplaceAll(msg, "with this model", "")) {
+		(custom && !fieldFirst.MatchString(msg[:at[0]])) {
+		return false
+	}
+	// "not supported with <this model>" is no conflict.
+	rest := strings.ReplaceAll(msg, "with this model", "")
+	if model != "" {
+		for _, p := range []string{"with ", "when using "} {
+			rest = strings.ReplaceAll(rest, p+strings.ToLower(model), "")
+		}
+	}
+	if needsThinking.MatchString(rest) {
 		return false
 	}
 	// A field the caller added may be the subject wherever it is named.
@@ -187,8 +201,12 @@ func (s *thinkingOffStep) rejected(apiErr *APIError) bool {
 	if _, own := s.req.Extra["thinking"]; own {
 		return false // the caller's object was sent, not ours
 	}
+	custom := len(s.req.Extra) > 0
+	for k := range s.req.Headers {
+		custom = custom || strings.EqualFold(k, "anthropic-beta")
+	}
 	msg := strings.ToLower(apiErr.Message)
-	if !thinkingTypeRejected(msg, s.sent, s.req.Extra) {
+	if !thinkingTypeRejected(msg, s.sent, s.model, s.req.Extra, custom) {
 		return false
 	}
 	s.next, s.cause = anthropicOffOmit, apiErr

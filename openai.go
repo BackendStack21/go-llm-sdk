@@ -706,6 +706,19 @@ type oaErrorBody struct {
 	bare bool
 }
 
+// isErrorEnvelope reports whether a 2xx body is a JSON object that carries a
+// provider error, whatever its Content-Type says.
+func isErrorEnvelope(body []byte) bool {
+	if b := bytes.TrimSpace(body); len(b) == 0 || b[0] != '{' {
+		return false
+	}
+	var env struct {
+		Error *oaErrorBody `json:"error"`
+	}
+	return json.Unmarshal(body, &env) == nil && env.Error != nil &&
+		(env.Error.Message != "" || env.Error.Type != "" || env.Error.Code != nil)
+}
+
 // UnmarshalJSON tolerates a non-object "error" value: "", false, 0 and null
 // are not provider errors and must not fail an otherwise-good response; a
 // non-empty string is kept as the message.
@@ -880,7 +893,7 @@ func mapOpenAIStreamEvent(data []byte, acc *streamAccum) (deltas []Delta, done b
 			call.args.WriteString(args)
 			deltas = append(deltas, Delta{Kind: DeltaToolArgs, Text: args, ToolIndex: call.pos, ToolID: call.id, ToolName: call.name})
 		}
-		if ch.FinishReason != "" {
+		if ch.FinishReason != "" && acc.failed == nil { // a failure is final
 			acc.stopReason = ch.FinishReason
 			// Not returned here: this chunk's deltas and a later usage chunk
 			// still count.

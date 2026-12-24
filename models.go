@@ -141,6 +141,9 @@ func listModelsOpenAI(ctx context.Context, pc *providerClient) ([]Model, error) 
 		if len(entries) == 0 {
 			entries = r.Models
 		}
+		if len(entries) == 0 && isErrorEnvelope(data) {
+			return nil, terminal(pc.httpError(http.StatusOK, data)) // not an empty (cached) list
+		}
 	}
 	out := make([]Model, 0, len(entries))
 	for _, m := range entries {

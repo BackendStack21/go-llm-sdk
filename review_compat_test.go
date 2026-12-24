@@ -129,31 +129,32 @@ func TestReview_StreamNonSSEStillBuffered(t *testing.T) {
 
 func TestReview_SniffSSE(t *testing.T) {
 	cases := map[string]bool{
-		"data: x\n\n":                            true,
-		"data:x":                                 true,
-		"event: a\ndata: x":                      true,
-		"id: 1\ndata: x":                         true,
-		"retry: 100\n":                           true,
-		": keepalive\n\n":                        true,
-		"\n\n: keepalive":                        true,
-		"\xef\xbb\xbfdata:x":                     true,
-		`{"choices":[]}`:                         false,
-		` [{"error":{}}]`:                        false,
-		"":                                       false,
-		"   ":                                    false,
-		"data":                                   false, // truncated: not enough to tell
-		"dat":                                    false,
-		"database error":                         false,
-		"error: boom":                            false,
-		"<html>":                                 false,
-		"\xef\xbb":                               false,
-		"idle":                                   false,
-		"retry later please":                     false,
-		strings.Repeat(" ", 300) + "data: x\n\n": false, // past the sniff window: not guessed
+		"data: x\n\n":        true,
+		"data:x":             true,
+		"event: a\ndata: x":  true,
+		"id: 1\ndata: x":     true,
+		"retry: 100\n":       true,
+		": keepalive\n\n":    true,
+		"\n\n: keepalive":    true,
+		"\xef\xbb\xbfdata:x": true,
+		`{"choices":[]}`:     false,
+		` [{"error":{}}]`:    false,
+		"":                   false,
+		"   ":                false,
+		"data":               false, // truncated: not enough to tell
+		"dat":                false,
+		"database error":     false,
+		"error: boom":        false,
+		"<html>":             false,
+		"\xef\xbb":           false,
+		"idle":               false,
+		"retry later please": false,
+		strings.Repeat("\n", 300) + "data: x\n\n": true,
+		strings.Repeat("\n", 300) + "{}":          false,
 	}
 	for body, want := range cases {
 		for _, wrap := range []func(io.Reader) io.Reader{func(r io.Reader) io.Reader { return r }, iotest.OneByteReader} {
-			got, err := sniffSSE(newSSEReader(wrap(strings.NewReader(body))))
+			got, err := sniffSSE(newSSEReader(wrap(strings.NewReader(body))), nil)
 			if got != want {
 				t.Errorf("sniffSSE(%q) = %v, want %v", body, got, want)
 			}
@@ -173,7 +174,7 @@ var undecidedSniff = map[string]bool{"": true, "   ": true, "data": true, "dat":
 func TestReview_SniffSSEKeepsErrorInsideBOM(t *testing.T) {
 	boom := errors.New("socket gone")
 	for _, lead := range []string{"", "\xef", "\xef\xbb", " \n", "dat"} {
-		sse, err := sniffSSE(newSSEReader(io.MultiReader(strings.NewReader(lead), iotest.ErrReader(boom))))
+		sse, err := sniffSSE(newSSEReader(io.MultiReader(strings.NewReader(lead), iotest.ErrReader(boom))), nil)
 		if sse || !errors.Is(err, boom) {
 			t.Errorf("lead %q: sse=%v err=%v, want the read error", lead, sse, err)
 		}
