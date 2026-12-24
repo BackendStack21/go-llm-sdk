@@ -554,6 +554,7 @@ func foldReasoning(content, reasoning string, details []oaReasoningDetail, chunk
 type oaRespChoice struct {
 	Message      oaRespMessage `json:"message"`
 	FinishReason string        `json:"finish_reason"`
+	Error        *oaErrorBody  `json:"error"`
 }
 
 type oaUsageDetails struct {
@@ -749,9 +750,13 @@ var oaFailedFinish = map[string]bool{
 }
 
 // failedFinish is the error for such a finish reason, nil for any other.
-func failedFinish(reason string) error {
+// detail is the choice's own error object (OpenRouter), which says why.
+func failedFinish(reason string, detail *oaErrorBody) error {
 	if !oaFailedFinish[reason] {
 		return nil
+	}
+	if detail != nil && detail.Message != "" {
+		return fmt.Errorf("%w: finish_reason %s: %s", errGenerationFailed, reason, detail.Message)
 	}
 	return fmt.Errorf("%w: finish_reason %s", errGenerationFailed, reason)
 }
@@ -796,7 +801,7 @@ func parseOpenAIResponse(body []byte) (*ChatResult, error) {
 	if r.Usage != nil {
 		res.Usage = usageFromOpenAI(r.Usage)
 	}
-	return res, failedFinish(ch.FinishReason)
+	return res, failedFinish(ch.FinishReason, ch.Error)
 }
 
 // ── streaming ────────────────────────────────────────────────────────────
@@ -822,6 +827,7 @@ type oaStreamToolCall struct {
 type oaStreamChoice struct {
 	Delta        oaStreamDelta `json:"delta"`
 	FinishReason string        `json:"finish_reason"`
+	Error        *oaErrorBody  `json:"error"`
 }
 
 type oaStreamChunk struct {
@@ -876,9 +882,9 @@ func mapOpenAIStreamEvent(data []byte, acc *streamAccum) (deltas []Delta, done b
 		}
 		if ch.FinishReason != "" {
 			acc.stopReason = ch.FinishReason
-			if err := failedFinish(ch.FinishReason); err != nil {
-				return deltas, false, err
-			}
+			// Not returned here: this chunk's deltas and a later usage chunk
+			// still count.
+			acc.failed = failedFinish(ch.FinishReason, ch.Error)
 			acc.finishReason = mapOpenAIFinishReason(ch.FinishReason)
 			if acc.finishReason == FinishStop && len(acc.calls) > 0 {
 				acc.finishReason = FinishToolCalls

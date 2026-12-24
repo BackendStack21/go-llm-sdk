@@ -138,11 +138,19 @@ func TestThinkingTypeRejected(t *testing.T) {
 		`max_tokens: too large`:                              false,
 		`thinking: Extra inputs are not permitted`:           true,
 		`This model does not support the thinking parameter`: true,
-		`thinking.type: 'disabled' is not available on this model; lower output_config.effort instead`: true,
-		`tool type computer_20250124 is not supported for model claude-x-thinking`:                     false,
-		`tool x is not available when thinking is disabled`:                                            false,
+		`thinking.type: 'disabled' is not available on this model; lower output_config.effort instead`:      true,
+		`tool type computer_20250124 is not supported for model claude-x-thinking`:                          false,
+		`thinking.type: Input should be 'enabled' or 'adaptive'`:                                            true,
+		`thinking.type "disabled" is not supported with this model`:                                         true,
+		"context_management.edits.0: clear_thinking_20251015 requires `thinking` to be enabled or adaptive": false,
+		`output_config.task_budget cannot be used when thinking is turned off; set thinking to adaptive`:    false,
+		"betas: interleaved-thinking-2025-05-14 requires thinking; remove the beta or enable `thinking`":    false,
+		`thinking: "disabled" is not supported together with context editing`:                               false,
+		`max_tokens must be greater than thinking.budget_tokens`:                                            false,
+		`tools.0: unsupported option, thinking is off`:                                                      false,
+		`tool x is not available when thinking is disabled`:                                                 false,
 	} {
-		if got := thinkingTypeRejected(strings.ToLower(msg), anthropicOffDisabled, strings.Contains(msg, "effort xhigh")); got != want {
+		if got := thinkingTypeRejected(strings.ToLower(msg), anthropicOffDisabled, nil); got != want {
 			t.Errorf("%q = %v, want %v", msg, got, want)
 		}
 	}

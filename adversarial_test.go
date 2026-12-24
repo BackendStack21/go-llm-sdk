@@ -52,7 +52,8 @@ func TestThinkingDisabledOnStrictGateways(t *testing.T) {
 func TestUnrelated400DoesNotTeachThinkingOff(t *testing.T) {
 	for msg, wantFirst := range map[string]int{
 		"tool type computer_20250124 is not supported for model claude-x-thinking": 1,
-		"tool x requires thinking": 2, // tried without the field, still refused
+		"tool x requires thinking":    1,
+		"thinking: unknown parameter": 2, // tried without the field, still refused
 	} {
 		srv, sent := wireServer(t, 400, fmt.Sprintf(`{"error":{"type":"invalid_request_error","message":%q}}`, msg))
 		c := newTestClient(t, ProviderConfig{ID: "anthropic", Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k"}, srv)
@@ -104,6 +105,7 @@ func TestRateLimitLookalikes(t *testing.T) {
 	}{
 		{"reset time in a plain limit", FormatOpenAI, `{"error":{"message":"Too many requests. Your rate limit will reset at 12:00:05 UTC."}}`, 2, true},
 		{"zai rate limit", FormatOpenAI, `{"error":{"code":"1302","message":"Rate limit reached for requests"}}`, 2, true},
+		{"zai numeric code", FormatOpenAI, `{"error":{"code":1308,"message":"Usage limit reached for 5 hour"}}`, 1, false},
 		{"zai plan window", FormatOpenAI, `{"error":{"code":"1316","message":"Usage limit reached for the past 5 hours"}}`, 1, false},
 		{"openai empty balance", FormatOpenAI, `{"error":{"message":"` + quota + `"}}`, 1, false},
 		{"gemini per minute", FormatGemini, details("GenerateRequestsPerMinutePerProjectPerModel-FreeTier"), 2, true},
@@ -174,5 +176,138 @@ func TestKimiWeightsElsewhereKeepSampling(t *testing.T) {
 	oa := buildOpenAIRequest(ProviderConfig{ID: "vllm", Format: FormatOpenAI}, req, "kimi-k2.5", false, true)
 	if oa.Temperature == nil || oa.TopP == nil {
 		t.Error("temperature / top_p dropped on another provider")
+	}
+}
+
+// A 400 about a feature that needs thinking is the caller's to see. Omitting
+// the field would succeed on models that think by default, so success of the
+// retry proves nothing.
+func TestThinkingConflictIsNotSwallowed(t *testing.T) {
+	for _, tc := range []struct {
+		msg   string
+		extra string
+	}{
+		{"context_management.edits.0: clear_thinking_20251015 requires `thinking` to be enabled or adaptive", "context_management"},
+		{"output_config.task_budget cannot be used when thinking is turned off; set thinking to adaptive", "output_config"},
+		{"thinking.type disabled is not supported by shiny_feature", "shiny_feature"},
+	} {
+		var sent []any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var m map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&m)
+			sent = append(sent, m["thinking"])
+			if m[tc.extra] != nil && m["thinking"] != nil {
+				w.WriteHeader(400)
+				fmt.Fprintf(w, `{"error":{"type":"invalid_request_error","message":%q}}`, tc.msg)
+				return
+			}
+			_, _ = io.WriteString(w, m3Reply(FormatAnthropic))
+		}))
+		c := newTestClient(t, ProviderConfig{ID: "anthropic", Format: FormatAnthropic, BaseURL: srv.URL, APIKey: "k"}, srv)
+		err := runOp(c, "call", &ChatRequest{Messages: userMsgs(), Thinking: "disabled", Extra: map[string]any{tc.extra: map[string]any{"x": 1}}})
+		if err == nil || !strings.Contains(err.Error(), "thinking") || len(sent) != 1 {
+			t.Errorf("%q: err = %v, sent %v", tc.msg, err, sent)
+		}
+		if err := runOp(c, "call", &ChatRequest{Messages: userMsgs(), Thinking: "disabled"}); err != nil || sent[len(sent)-1] == nil {
+			t.Errorf("%q: later request: err = %v, sent %v", tc.msg, err, sent)
+		}
+		srv.Close()
+	}
+}
+
+// Buffered and streaming agree on what a failed finish reason returns, and
+// nothing the provider sent with it is lost.
+func TestFailedFinishShapes(t *testing.T) {
+	const detail = `"finish_reason":"error","error":{"code":502,"message":"upstream overloaded, key sk-secret-1234"}`
+	const usage = `"usage":{"prompt_tokens":3,"completion_tokens":2}`
+	for _, tc := range []struct {
+		name, buffered string
+		stream         []string
+		content        string
+		calls          int
+	}{
+		{"text in the failing chunk", `{"choices":[{"message":{"content":"The answer is"},` + detail + `}],` + usage + `}`,
+			[]string{`{"choices":[{"delta":{"content":"The answer is"},` + detail + `}]}`, `{"choices":[],` + usage + `}`, "[DONE]"}, "The answer is", 1},
+		{"nothing generated", `{"choices":[{"message":{"content":""},` + detail + `}]}`,
+			[]string{`{"choices":[{"delta":{},` + detail + `}]}`, "[DONE]"}, "", 2},
+		{"broken off after the failure", "",
+			[]string{`{"choices":[{"delta":{"content":"The"},` + detail + `}]}`, `{broken`}, "The", 1},
+	} {
+		for _, stream := range []bool{false, true} {
+			if !stream && tc.buffered == "" {
+				continue
+			}
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+				if !stream {
+					_, _ = io.WriteString(w, tc.buffered)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, ev := range tc.stream {
+					fmt.Fprintf(w, "data: %s\n\n", ev)
+				}
+			}))
+			c := newTestClient(t, ProviderConfig{ID: "openrouter", Format: FormatOpenAI, BaseURL: srv.URL, APIKey: "sk-secret-1234"}, srv)
+			c.pc.opts.retry = RetryPolicy{MaxAttempts: 2}
+			var res *ChatResult
+			var err error
+			var seen string
+			if stream {
+				res, err = c.CallStream(context.Background(), &ChatRequest{Messages: userMsgs()}, func(d Delta) error { seen += d.Text; return nil })
+			} else {
+				res, err = c.Call(context.Background(), &ChatRequest{Messages: userMsgs()})
+			}
+			srv.Close()
+			if !errors.Is(err, errGenerationFailed) || !strings.Contains(err.Error(), "upstream overloaded") || strings.Contains(err.Error(), "sk-secret") {
+				t.Errorf("%s stream=%v: err = %v", tc.name, stream, err)
+			}
+			if calls != tc.calls || (res != nil) != (tc.content != "") || (stream && seen != tc.content) {
+				t.Errorf("%s stream=%v: %d calls, res %+v, deltas %q", tc.name, stream, calls, res, seen)
+				continue
+			}
+			if res != nil && (res.Content != tc.content || (tc.buffered != "" && res.Usage.CompletionTokens != 2)) {
+				t.Errorf("%s stream=%v: res = %+v", tc.name, stream, res)
+			}
+		}
+	}
+}
+
+// The final event's order is taken only when it describes the streamed text
+// and reasoning, not merely the same number of bytes and items.
+func TestResponsesLayoutIgnoresReorderedTerminal(t *testing.T) {
+	msg := func(s, phase string) string {
+		return fmt.Sprintf(`{"type":"message","phase":%q,"content":[{"type":"output_text","text":%q}]}`, phase, s)
+	}
+	think := func(sig string) string {
+		return fmt.Sprintf(`{"type":"reasoning","encrypted_content":%q,"summary":[]}`, sig)
+	}
+	const call = `{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"}`
+	run := func(terminal ...string) []BlockRef {
+		acc := newStreamAccum()
+		for _, ev := range []string{
+			`{"type":"response.output_item.done","output_index":0,"item":` + think("E1") + `}`,
+			`{"type":"response.output_text.delta","output_index":1,"delta":"AAAA"}`,
+			`{"type":"response.output_item.done","output_index":2,"item":` + call + `}`,
+			`{"type":"response.output_item.done","output_index":3,"item":` + think("E2") + `}`,
+			`{"type":"response.output_text.delta","output_index":4,"delta":"BB"}`,
+			`{"type":"response.completed","response":{"status":"completed","output":[` + strings.Join(terminal, ",") + `]}}`,
+		} {
+			if _, _, err := mapResponsesStreamEvent([]byte(ev), acc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return acc.result().Layout
+	}
+	a, b := msg("AAAA", "commentary"), msg("BB", "final_answer")
+	if got := run(think("E1"), a, call, think("E2"), b); len(got) != 5 {
+		t.Errorf("matching order: layout = %v", got)
+	}
+	if got := run(think("E1"), b, call, think("E2"), a); got != nil {
+		t.Errorf("texts swapped: layout = %v", got)
+	}
+	if got := run(think("E2"), a, call, think("E1"), b); got != nil {
+		t.Errorf("reasoning swapped: layout = %v", got)
 	}
 }

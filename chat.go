@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -407,7 +408,15 @@ func (pc *providerClient) httpError(status int, body []byte) *APIError {
 			case e != nil:
 				msg = string(e.Message)
 			}
-			code, _ = c.(string)
+			switch v := c.(type) {
+			case string:
+				code = v
+			case float64:
+				// A provider's own code (Z.ai 1308), not a repeated HTTP status.
+				if v >= 1000 && v < 1e6 {
+					code = strconv.Itoa(int(v))
+				}
+			}
 			// Kimi names an exhausted account in the error type only.
 			if code == "" && env.Error != nil && env.Error.Type == kimiQuotaExhaustedCode {
 				code = kimiQuotaExhaustedCode
@@ -580,6 +589,7 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 		res, err = pc.parseResponse(data, url, pc.jsonTool(req))
 		res.withHeaderMeta(hdr)
 		if errors.Is(err, errGenerationFailed) && res.empty() {
+			res = nil
 			return 0, err // nothing was generated: retry like a transport error
 		}
 		return 0, terminal(err)
@@ -927,6 +937,14 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 		return nil
 	})
 
+	if acc.failed != nil {
+		failed := pc.redactErr(acc.failed)
+		if perr == nil || errors.Is(perr, errStreamStop) {
+			perr = failed
+		} else {
+			perr = fmt.Errorf("%w (then: %w)", failed, perr)
+		}
+	}
 	switch {
 	case perr == nil, errors.Is(perr, errStreamStop):
 		// A bare [DONE] (nothing emitted, no finish) is an empty premature
@@ -999,6 +1017,7 @@ type streamAccum struct {
 	thinkingIndex     map[int]*thinkingAccum
 	finishReason      string
 	stopReason        string // provider's own stop reason, verbatim
+	failed            error  // the finish reason reported a provider failure
 	sawFinish         bool   // provider sent a completion signal (even an unmapped one)
 	usage             Usage
 	emitted           bool                    // any delta delivered to the consumer

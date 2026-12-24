@@ -626,23 +626,30 @@ func backfillResponsesOutput(acc *streamAccum, output []rsOutputItem, deltas []D
 // is partial or reordered leaves the turn in the default order.
 func (a *streamAccum) adoptResponsesLayout(output []rsOutputItem) {
 	refs := responsesLayout(output)
-	var thinking, text int
+	var text strings.Builder
 	calls := make([]string, 0, len(a.calls))
-	for i, item := range output {
-		if item.Type == "function_call" {
-			calls = append(calls, output[i].CallID)
+	sigs := make([]string, 0, len(a.thinking))
+	for i := range output {
+		switch item := &output[i]; item.Type {
+		case "function_call":
+			calls = append(calls, item.CallID)
+		case "reasoning":
+			sigs = append(sigs, item.EncryptedContent)
+		case "message":
+			for _, p := range item.Content {
+				if p.Type == "output_text" {
+					text.WriteString(p.Text)
+				}
+			}
 		}
 	}
-	for _, r := range refs {
-		switch r.Kind {
-		case BlockThinking:
-			thinking++
-		case BlockText:
-			text += r.Len
-		}
-	}
-	if thinking != len(a.thinking) || text != a.content.Len() || len(calls) != len(a.calls) {
+	if len(sigs) != len(a.thinking) || len(calls) != len(a.calls) || text.String() != a.content.String() {
 		return
+	}
+	for i, b := range a.thinking {
+		if b.sig.String() != sigs[i] {
+			return
+		}
 	}
 	for i, c := range a.calls {
 		if c.id != calls[i] {

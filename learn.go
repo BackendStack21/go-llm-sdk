@@ -107,16 +107,26 @@ func (pc *providerClient) thinkingOff(req *ChatRequest, model string) string {
 	return anthropicOffDisabled
 }
 
-// thinkingParam finds the parameter in a (lower-cased) error message; a model
-// or tool name such as "claude-x-thinking" is not it.
-var thinkingParam = regexp.MustCompile(`(?:^|[^a-z0-9_-])thinking(?:[^a-z0-9_-]|$)`)
+var (
+	// thinkingParam finds the parameter in a (lower-cased) error message; a
+	// model or tool name such as "claude-x-thinking" is not it.
+	thinkingParam = regexp.MustCompile(`(?:^|[^a-z0-9_-])thinking(?:[^a-z0-9_-]|$)`)
+	// paramRefused is how servers say that a field or its value is not taken.
+	paramRefused = regexp.MustCompile(`not support|unsupported|not (?:permitted|allowed|accept|available|valid|recognized)|unknown|unrecognized|unexpected|invalid|input should be|must be one of|always on|(?:cannot|can't) be (?:disabled|turned off)|between_tools`)
+	// needsThinking marks a conflict between thinking being off and something
+	// else in the request: the caller's to resolve, never by thinking anyway.
+	needsThinking = regexp.MustCompile(`\b(?:requires?|needs?|with|without|when|while|if|unless|combined?|together|conflicts?|incompatible|to use|enable|thinking blocks?|thinking is (?:disabled|off))\b`)
+	// otherField is a request field; named ahead of thinking, it is what the
+	// message is about.
+	otherField = regexp.MustCompile(`\b(?:messages|system|tools|tool_choice|output_config|context_management|betas|container|mcp_servers|max_tokens|temperature|top_p|top_k|stop_sequences|metadata)\b`)
+)
 
-// thinkingTypeRejected reports whether a (lower-cased) 400 message may reject
-// the thinking.type value itself. Gateways word this freely, so any mention
-// of the parameter counts, except where the complaint is about something
-// else: a thinking block in the messages, a feature that needs thinking on,
-// or an effort level the caller set (ownEffort).
-func thinkingTypeRejected(msg, sent string, ownEffort bool) bool {
+// thinkingTypeRejected reports whether a (lower-cased) 400 message rejects
+// the thinking.type value itself. Gateways word that freely, but a message
+// that reads as a conflict with another part of the request must not match:
+// dropping the field would hide the caller's error and turn thinking on. In
+// doubt the error stands.
+func thinkingTypeRejected(msg, sent string, extra map[string]any) bool {
 	// The two wordings Anthropic documents go on with advice that may
 	// mention effort or messages: matched before the exclusions.
 	if strings.Contains(msg, "thinking.type."+sent) && strings.Contains(msg, "not supported for this model") {
@@ -125,13 +135,18 @@ func thinkingTypeRejected(msg, sent string, ownEffort bool) bool {
 	if sent == anthropicOffDisabled && strings.Contains(msg, "to turn thinking off on this model") {
 		return true
 	}
-	switch {
-	case strings.Contains(msg, "messages."),
-		strings.Contains(msg, "thinking is disabled"),
-		ownEffort && strings.Contains(msg, "effort"):
+	at := thinkingParam.FindStringIndex(msg)
+	if at == nil || !paramRefused.MatchString(msg) || otherField.MatchString(msg[:at[0]]) ||
+		needsThinking.MatchString(strings.ReplaceAll(msg, "with this model", "")) {
 		return false
 	}
-	return thinkingParam.MatchString(msg)
+	// A field the caller added may be the subject wherever it is named.
+	for k := range extra {
+		if strings.Contains(msg, strings.ToLower(k)) || (k == "output_config" && strings.Contains(msg, "effort")) {
+			return false
+		}
+	}
+	return true
 }
 
 // thinkingOffStep walks one call down the values for Thinking "disabled":
@@ -172,9 +187,8 @@ func (s *thinkingOffStep) rejected(apiErr *APIError) bool {
 	if _, own := s.req.Extra["thinking"]; own {
 		return false // the caller's object was sent, not ours
 	}
-	_, ownEffort := s.req.Extra["output_config"]
 	msg := strings.ToLower(apiErr.Message)
-	if !thinkingTypeRejected(msg, s.sent, ownEffort) {
+	if !thinkingTypeRejected(msg, s.sent, s.req.Extra) {
 		return false
 	}
 	s.next, s.cause = anthropicOffOmit, apiErr
