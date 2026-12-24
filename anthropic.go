@@ -314,7 +314,8 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 	//     rejects empty and whitespace-only text blocks); the user turns
 	//     around it merge so role alternation still holds.
 	dropped := false
-	inlineSystem := map[int]int{} // index in out.Messages → index in req.Messages
+	type placed struct{ at, src int } // indexes in out.Messages and req.Messages
+	var inlineSystem []placed         // in message order, so errors name the first
 	appendMsg := func(role string, blocks []anBlock) {
 		if n := len(out.Messages); dropped && role == "user" && n > 0 && out.Messages[n-1].Role == "user" {
 			out.Messages[n-1].Content = append(out.Messages[n-1].Content, blocks...)
@@ -336,7 +337,7 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 			}
 			// Merge the run of consecutive system messages. Its position is
 			// checked at the end, on the turns that are really sent.
-			inlineSystem[len(out.Messages)] = i
+			inlineSystem = append(inlineSystem, placed{at: len(out.Messages), src: i})
 			var blocks []anBlock
 			for ; i < len(req.Messages) && req.Messages[i].Role == RoleSystem; i++ {
 				if c := req.Messages[i].Content; c != "" {
@@ -425,9 +426,9 @@ func buildAnthropicRequestQ(req *ChatRequest, model string, stream bool, q Quirk
 			appendMsg("user", results)
 		}
 	}
-	for at, i := range inlineSystem {
-		if out.Messages[at-1].Role != "user" || (at+1 < len(out.Messages) && out.Messages[at+1].Role != "assistant") {
-			return nil, &ConfigError{Msg: fmt.Sprintf("message %d: Anthropic accepts a mid-conversation system message only after a user turn, and either last or before an assistant turn (empty assistant turns are not sent)", i)}
+	for _, p := range inlineSystem {
+		if out.Messages[p.at-1].Role != "user" || (p.at+1 < len(out.Messages) && out.Messages[p.at+1].Role != "assistant") {
+			return nil, &ConfigError{Msg: fmt.Sprintf("message %d: Anthropic accepts a mid-conversation system message only after a user turn, and either last or before an assistant turn (empty assistant turns are not sent)", p.src)}
 		}
 	}
 
