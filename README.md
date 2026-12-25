@@ -17,7 +17,7 @@ Multi-provider Go SDK for LLM inference endpoints — **OpenAI, Google Gemini, D
 ## Install
 
 ```bash
-go get github.com/BackendStack21/go-llm-sdk@v1.1.1
+go get github.com/BackendStack21/go-llm-sdk@v1.2.0
 ```
 
 Requires Go 1.25+. No dependencies beyond the standard library.
@@ -489,11 +489,11 @@ Coverage sits at **98.6%** of statements (unit suite, no e2e), including the str
 
 See [AGENTS.md](AGENTS.md) for the architecture map, invariants, testing conventions, and the odek migration path.
 
-## Upgrading to the next release (from v1.1.1)
+## Upgrading to v1.2.0 (from v1.1.1)
 
 New API only: `ChatResult.Layout` / `Message.Layout` (`BlockRef`, `BlockKind`), `ToolDef.Strict`, `ResponseMeta.StopReason`, `Quirks.AnthropicInlineSystem`, `LearnThinkingOff`, thinking level `xhigh`, built-in provider `openrouter`, `ChatResult.ReasoningDetails` / `Message.ReasoningDetails`, `Quirks.ReasoningObject` / `EffortLevels` / `ThinkingObjectModels` / `FixedSampling` / `MaxCompletionTokens`. Unkeyed literals of those structs need field names. Behavior changes:
 
-| Area | v1.1.1 | Now | What to do |
+| Area | v1.1.1 | v1.2.0 | What to do |
 |---|---|---|---|
 | Assistant replay (Anthropic, Responses) | Always thinking, text, calls (Responses: reasoning, calls, text), whatever the model's order — a 400 on recent Claude models | The model's own order, via `Layout` | Append `res.AssistantMessage()`, or copy `Layout` |
 | Anthropic `Thinking: "disabled"` | Field omitted: thinking stayed on for models that think by default | `{type: disabled}` sent, with a per-model fallback | — |
@@ -574,7 +574,7 @@ v1.0 removes or renames nothing exported. Existing code compiles unchanged unles
 
 ## Status
 
-v1.1.1 — stable. The exported API follows semantic versioning from here: breaking changes only in a new major version.
+v1.2.0 — stable. The exported API follows semantic versioning from here: breaking changes only in a new major version.
 
 ## License
 
