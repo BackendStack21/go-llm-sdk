@@ -208,7 +208,7 @@ func (tg e2eTarget) testBuffered(t *testing.T) {
 	cc := tg.chat(t)
 	res, err := cc.Call(e2eCtx(t, 120*time.Second), &ChatRequest{
 		Messages:  []Message{{Role: RoleUser, Content: "Reply with exactly: OK"}},
-		MaxTokens: 20,
+		MaxTokens: 500,
 	})
 	if err != nil {
 		t.Fatalf("Call: %v", err)
@@ -231,7 +231,7 @@ func (tg e2eTarget) testStreaming(t *testing.T) {
 	sawContent := false
 	res, err := cc.CallStream(e2eCtx(t, 120*time.Second), &ChatRequest{
 		Messages:  []Message{{Role: RoleUser, Content: "Count from 1 to 5, digits only."}},
-		MaxTokens: 60,
+		MaxTokens: 1000,
 	}, func(d Delta) error {
 		if d.Kind == DeltaContent {
 			sawContent = true
