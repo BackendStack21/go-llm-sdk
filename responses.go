@@ -26,11 +26,13 @@ type rsTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Strict      bool            `json:"strict,omitempty"`
 }
 
 type rsEasyMessage struct {
 	Role    string `json:"role"`
 	Content any    `json:"content"`
+	Phase   string `json:"phase,omitempty"` // assistant only
 }
 
 type rsInputContentPart struct {
@@ -151,7 +153,7 @@ func responsesEffort(thinking string) string {
 	switch thinking {
 	case "enabled":
 		return "medium"
-	case "low", "medium", "high", "max":
+	case "low", "medium", "high", "xhigh", "max":
 		return thinking
 	case "disabled":
 		return "none"
@@ -197,7 +199,8 @@ func buildResponsesRequest(req *ChatRequest, model string, stream bool) rsReques
 			Type:        "function",
 			Name:        t.Name,
 			Description: t.Description,
-			Parameters:  t.Parameters,
+			Parameters:  t.schema(),
+			Strict:      t.Strict,
 		})
 	}
 	effort := responsesEffort(req.Thinking)
@@ -216,6 +219,31 @@ func responsesReasoningItem(summary, encrypted string) rsReasoningItem {
 		sum = append(sum, rsSummaryText{Type: "summary_text", Text: summary})
 	}
 	return rsReasoningItem{Type: "reasoning", EncryptedContent: encrypted, Summary: sum}
+}
+
+func responsesCallItem(tc ToolCall) rsFunctionCallItem {
+	return rsFunctionCallItem{Type: "function_call", CallID: tc.ID, Name: tc.Name, Arguments: tc.Arguments}
+}
+
+// appendOrderedResponses replays an assistant turn item by item in the order
+// the model produced it. Unsigned reasoning is skipped as in the default
+// order.
+func appendOrderedResponses(input []any, m Message, ordered []orderedBlock) []any {
+	for _, b := range ordered {
+		switch b.kind {
+		case BlockThinking:
+			if tb := m.ThinkingBlocks[b.index]; tb.Signature != "" {
+				input = append(input, responsesReasoningItem(tb.Text, tb.Signature))
+			}
+		case BlockToolCall:
+			input = append(input, responsesCallItem(m.ToolCalls[b.index]))
+		default:
+			if b.text != "" {
+				input = append(input, rsEasyMessage{Role: "assistant", Content: b.text, Phase: b.phase})
+			}
+		}
+	}
+	return input
 }
 
 func buildResponsesInput(req *ChatRequest) (instructions string, input []any) {
@@ -246,6 +274,10 @@ func buildResponsesInput(req *ChatRequest) (instructions string, input []any) {
 			// reasoning as an encrypted reasoning item gated on
 			// ThinkingSignature, so Quirks.EchoReasoningWithTools has nothing to
 			// act on here and no reasoning_content key exists to echo.
+			if ordered := m.orderedBlocks(); ordered != nil {
+				input = appendOrderedResponses(input, m, ordered)
+				continue
+			}
 			if len(m.ThinkingBlocks) > 0 {
 				// Every signed reasoning item, in order. Unsigned blocks
 				// cannot be replayed statelessly (store=false) and are
@@ -259,12 +291,7 @@ func buildResponsesInput(req *ChatRequest) (instructions string, input []any) {
 				input = append(input, responsesReasoningItem(m.ReasoningContent, m.ThinkingSignature))
 			}
 			for _, tc := range m.ToolCalls {
-				input = append(input, rsFunctionCallItem{
-					Type:      "function_call",
-					CallID:    tc.ID,
-					Name:      tc.Name,
-					Arguments: tc.Arguments,
-				})
+				input = append(input, responsesCallItem(tc))
 			}
 			if m.Content != "" {
 				input = append(input, rsEasyMessage{Role: "assistant", Content: responsesContent(m)})
@@ -301,6 +328,7 @@ type rsOutputItem struct {
 	EncryptedContent string          `json:"encrypted_content"`
 	Summary          []rsSummaryText `json:"summary"`
 	Content          []rsContentPart `json:"content"`
+	Phase            oaFlexString    `json:"phase"`
 }
 
 type rsUsage struct {
@@ -364,8 +392,11 @@ func usageFromResponses(u *rsUsage) Usage {
 }
 
 func chatResultFromResponses(r *rsResponse) *ChatResult {
-	res := &ChatResult{Meta: ResponseMeta{ID: r.ID, Model: r.Model}}
+	res := &ChatResult{Meta: ResponseMeta{ID: r.ID, Model: r.Model, StopReason: responsesStopReason(r)}}
 	var summaries []string
+	// Builders, not +=: a hostile body can hold hundreds of thousands of
+	// parts.
+	var content, refusal strings.Builder
 	for _, item := range r.Output {
 		switch item.Type {
 		case "reasoning":
@@ -383,10 +414,10 @@ func chatResultFromResponses(r *rsResponse) *ChatResult {
 		case "message":
 			for _, p := range item.Content {
 				if p.Type == "output_text" && p.Text != "" {
-					res.Content += p.Text
+					content.WriteString(p.Text)
 				}
 				if p.Type == "refusal" {
-					res.Refusal += p.Refusal
+					refusal.WriteString(p.Refusal)
 				}
 			}
 		case "function_call":
@@ -401,12 +432,46 @@ func chatResultFromResponses(r *rsResponse) *ChatResult {
 			})
 		}
 	}
+	res.Content, res.Refusal = content.String(), refusal.String()
+	res.Layout = finishLayout(responsesLayout(r.Output), responsesOrder)
 	res.ReasoningContent = strings.Join(summaries, "\n")
 	res.FinishReason = refusalFinish(responsesFinishReason(r, len(res.ToolCalls) > 0), res.Refusal)
 	if r.Usage != nil {
 		res.Usage = usageFromResponses(r.Usage)
 	}
 	return res
+}
+
+// responsesLayout is the block order of a complete output array: one text ref
+// per message item.
+func responsesLayout(output []rsOutputItem) []BlockRef {
+	refs := make([]BlockRef, 0, len(output))
+	for _, item := range output {
+		switch item.Type {
+		case "reasoning":
+			refs = append(refs, BlockRef{Kind: BlockThinking})
+		case "function_call":
+			refs = append(refs, BlockRef{Kind: BlockToolCall})
+		case "message":
+			n := 0
+			for _, p := range item.Content {
+				if p.Type == "output_text" {
+					n += len(p.Text)
+				}
+			}
+			refs = append(refs, BlockRef{Kind: BlockText, Len: n, Phase: string(item.Phase)})
+		}
+	}
+	return refs
+}
+
+// responsesStopReason is the provider's own stop reason: why the response is
+// incomplete, or else its status.
+func responsesStopReason(r *rsResponse) string {
+	if r.IncompleteDetails != nil && r.IncompleteDetails.Reason != "" {
+		return r.IncompleteDetails.Reason
+	}
+	return r.Status
 }
 
 // reasoningSummary joins one reasoning item's summary texts.
@@ -482,7 +547,8 @@ func addResponsesReasoning(acc *streamAccum, idx int, item *rsOutputItem) {
 	b := acc.block(idx)
 	b.text.Reset()
 	b.text.WriteString(reasoningSummary(item.Summary))
-	b.sig = item.EncryptedContent
+	b.sig.Reset()
+	b.sig.WriteString(item.EncryptedContent)
 	if item.EncryptedContent != "" {
 		acc.thinkingSignature = item.EncryptedContent
 	}
@@ -555,6 +621,44 @@ func backfillResponsesOutput(acc *streamAccum, output []rsOutputItem, deltas []D
 	return deltas
 }
 
+// adoptResponsesLayout takes the block order from the final output array when
+// it describes exactly what was accumulated; a gateway whose terminal event
+// is partial or reordered leaves the turn in the default order.
+func (a *streamAccum) adoptResponsesLayout(output []rsOutputItem) {
+	refs := responsesLayout(output)
+	var text strings.Builder
+	calls := make([]string, 0, len(a.calls))
+	sigs := make([]string, 0, len(a.thinking))
+	for i := range output {
+		switch item := &output[i]; item.Type {
+		case "function_call":
+			calls = append(calls, item.CallID)
+		case "reasoning":
+			sigs = append(sigs, item.EncryptedContent)
+		case "message":
+			for _, p := range item.Content {
+				if p.Type == "output_text" {
+					text.WriteString(p.Text)
+				}
+			}
+		}
+	}
+	if len(sigs) != len(a.thinking) || len(calls) != len(a.calls) || text.String() != a.content.String() {
+		return
+	}
+	for i, b := range a.thinking {
+		if b.sig.String() != sigs[i] {
+			return
+		}
+	}
+	for i, c := range a.calls {
+		if c.id != calls[i] {
+			return
+		}
+	}
+	a.layout, a.layoutOrder = refs, responsesOrder
+}
+
 func mapResponsesStreamEvent(data []byte, acc *streamAccum) (deltas []Delta, done bool, err error) {
 	var ev rsStreamEvent
 	if err := json.Unmarshal(data, &ev); err != nil {
@@ -615,6 +719,8 @@ func mapResponsesStreamEvent(data []byte, acc *streamAccum) (deltas []Delta, don
 				acc.usage = usageFromResponses(ev.Response.Usage)
 			}
 			deltas = backfillResponsesOutput(acc, ev.Response.Output, deltas)
+			acc.adoptResponsesLayout(ev.Response.Output)
+			acc.stopReason = responsesStopReason(ev.Response)
 			hasTools := len(acc.calls) > 0
 			acc.finishReason = responsesFinishReason(ev.Response, hasTools)
 		} else if acc.finishReason == "" {

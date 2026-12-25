@@ -12,7 +12,8 @@ import (
 
 // OpenAI chat-completions format: the canonical passthrough. DeepSeek, Z.ai
 // (GLM) and Kimi ride this format; quirk flags on ProviderConfig decide the
-// thinking-field shape (reasoning_effort vs thinking object vs neither).
+// thinking-field shape (reasoning_effort, thinking object, OpenRouter's
+// reasoning object, or none).
 
 // ── request ──────────────────────────────────────────────────────────────
 
@@ -38,6 +39,7 @@ type oaMessage struct {
 	Content          *string         `json:"content"` // nil keeps JSON null for tool calls
 	ContentParts     []oaContentPart `json:"-"`
 	ReasoningContent *string         `json:"reasoning_content,omitempty"`
+	ReasoningDetails json.RawMessage `json:"reasoning_details,omitempty"`
 	ToolCalls        []oaToolCall    `json:"tool_calls,omitempty"`
 	ToolCallID       string          `json:"tool_call_id,omitempty"`
 }
@@ -91,6 +93,14 @@ func openAIContent(m Message) []oaContentPart {
 
 func openAIText(m Message) *string { return &m.Content }
 
+// oaReasoning is OpenRouter's reasoning object. Effort and MaxTokens are
+// mutually exclusive.
+type oaReasoning struct {
+	Enabled   *bool  `json:"enabled,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+	MaxTokens int    `json:"max_tokens,omitempty"`
+}
+
 type oaToolDef struct {
 	Type     string          `json:"type"` // "function"
 	Function json.RawMessage `json:"function"`
@@ -100,6 +110,7 @@ type oaToolFn struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
+	Strict      bool            `json:"strict,omitempty"`
 }
 
 type oaStreamOptions struct {
@@ -119,6 +130,7 @@ type oaRequest struct {
 	StreamOptions       *oaStreamOptions  `json:"stream_options,omitempty"`
 	ReasoningEffort     string            `json:"reasoning_effort,omitempty"`
 	IncludeReasoning    *bool             `json:"include_reasoning,omitempty"`
+	Reasoning           *oaReasoning      `json:"reasoning,omitempty"`
 	Thinking            *oaThinking       `json:"thinking,omitempty"`
 	ToolChoice          any               `json:"tool_choice,omitempty"`
 	ParallelToolCalls   *bool             `json:"parallel_tool_calls,omitempty"`
@@ -139,8 +151,9 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 		Seed:              req.Seed,
 	}
 	// OpenAI o-series/gpt-5 models reject max_tokens in favor of
-	// max_completion_tokens; everyone else keeps the classic parameter.
-	if modelUsesCompletionTokens(model) {
+	// max_completion_tokens, and some providers deprecated it; everyone else
+	// keeps the classic parameter.
+	if q.MaxCompletionTokens || modelUsesCompletionTokens(model) {
 		out.MaxCompletionTokens = req.MaxTokens
 	} else {
 		out.MaxTokens = req.MaxTokens
@@ -206,7 +219,11 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 			// format replays reasoning as an encrypted item instead.) Whether
 			// DeepSeek accepts a present-but-empty value is measured by
 			// TestE2EDeepSeekEmptyReasoningEcho, not assumed here.
-			if m.ReasoningContent != "" || (q.EchoReasoningWithTools && len(req.Tools) > 0) {
+			switch {
+			case q.ReasoningObject && len(m.ReasoningDetails) > 0:
+				// The typed array supersedes the plain text it contains.
+				om.ReasoningDetails = m.ReasoningDetails
+			case m.ReasoningContent != "" || (q.EchoReasoningWithTools && len(req.Tools) > 0):
 				rc := m.ReasoningContent
 				om.ReasoningContent = &rc
 			}
@@ -234,20 +251,21 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 	out.Messages = msgs
 
 	for _, t := range req.Tools {
-		fn, _ := json.Marshal(oaToolFn{Name: t.Name, Description: t.Description, Parameters: t.Parameters})
+		fn, _ := json.Marshal(oaToolFn{Name: t.Name, Description: t.Description, Parameters: t.schema(), Strict: t.Strict})
 		out.Tools = append(out.Tools, oaToolDef{Type: "function", Function: fn})
 	}
 
+	fixedSampling := modelForbidsTemperature(model) || hasModelPrefix(model, q.FixedSampling)
 	// Temperature: 0 → omit (provider default); negative → explicit 0.
 	// Models that only accept the default temperature never get the field.
-	if req.Temperature != 0 && !modelForbidsTemperature(model) {
+	if req.Temperature != 0 && !fixedSampling {
 		t := req.Temperature
 		if t < 0 {
 			t = 0
 		}
 		out.Temperature = &t
 	}
-	if req.TopP != 0 && !modelForbidsTemperature(model) {
+	if req.TopP != 0 && !fixedSampling {
 		p := req.TopP
 		if p < 0 {
 			p = 0
@@ -259,9 +277,15 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 		out.StreamOptions = &oaStreamOptions{IncludeUsage: true}
 	}
 
+	levels := q.effortLevels(model)
 	switch {
-	case q.ThinkingObject:
-		// Anthropic-style thinking object (DeepSeek, GLM).
+	case q.ReasoningObject:
+		out.Reasoning = openRouterReasoning(req)
+	case levels != nil:
+		// The model always thinks and takes reasoning_effort alone (Kimi K3).
+		out.ReasoningEffort = effortWithin(req.Thinking, levels)
+	case q.thinkingObjectModel(model):
+		// Anthropic-style thinking object (DeepSeek, GLM, Kimi K2.x).
 		switch req.Thinking {
 		case "enabled":
 			out.Thinking = &oaThinking{Type: "enabled"}
@@ -276,26 +300,22 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 			} else {
 				out.Thinking = &oaThinking{Type: "disabled"}
 			}
-		case "low", "medium", "high", "max":
+		case "low", "medium", "high", "xhigh", "max":
 			out.Thinking = &oaThinking{Type: "enabled"}
 			if q.ReasoningEffort {
-				// GLM has no "medium" effort level; odek's medium maps to high.
-				if req.Thinking == "medium" {
-					out.ReasoningEffort = "high"
-				} else {
-					out.ReasoningEffort = req.Thinking
-				}
+				out.ReasoningEffort = effortWithin(req.Thinking, lowHighMax)
 			}
 		}
 	case q.ReasoningEffort:
 		switch req.Thinking {
 		case "enabled":
 			out.ReasoningEffort = "medium"
-		case "low", "medium", "high":
+		case "low", "medium", "high", "xhigh":
 			out.ReasoningEffort = req.Thinking
 		case "max":
-			// "max" is the canonical highest level. OpenAI's portable
-			// reasoning_effort vocabulary tops out at "high".
+			// "max" means "as much as this format portably takes": "high" is
+			// the top level every reasoning model accepts. "xhigh" is an
+			// explicit request for the newer level and goes out as is.
 			out.ReasoningEffort = "high"
 		case "disabled":
 			// GPT-5.6 defaults to medium when the field is omitted, which
@@ -307,9 +327,9 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 			// "" → omit (provider default)
 		}
 	default:
-		// Provider accepts neither field (Kimi, plain gateways).
+		// Provider accepts neither field (older Kimi models, plain gateways).
 	}
-	if q.IncludeReasoning {
+	if q.IncludeReasoning && !q.ReasoningObject {
 		// Gateway reasoning opt-in (OpenRouter legacy form of `reasoning: {}`).
 		// Pointer so the key is absent entirely without the quirk.
 		yes := true
@@ -317,6 +337,24 @@ func buildOpenAIRequest(cfg ProviderConfig, req *ChatRequest, model string, stre
 	}
 
 	return out
+}
+
+// openRouterReasoning renders Thinking / ThinkingBudget as OpenRouter's
+// reasoning object; nil leaves the model's default.
+func openRouterReasoning(req *ChatRequest) *oaReasoning {
+	switch {
+	case req.Thinking == "disabled":
+		// Models that must reason answer 400, naming the constraint.
+		return &oaReasoning{Effort: "none"}
+	case req.ThinkingBudget > 0:
+		return &oaReasoning{MaxTokens: req.ThinkingBudget}
+	case req.Thinking == "enabled":
+		on := true
+		return &oaReasoning{Enabled: &on}
+	case req.Thinking != "":
+		return &oaReasoning{Effort: req.Thinking}
+	}
+	return nil
 }
 
 // reasoningEffortNonePatched returns a copy of the request with
@@ -471,28 +509,20 @@ func (s *oaFlexString) UnmarshalJSON(b []byte) error {
 }
 
 type oaRespMessage struct {
-	Role             string              `json:"role"`
-	Content          oaFlexContent       `json:"content"`
-	Refusal          oaFlexString        `json:"refusal"`
-	ReasoningContent oaFlexString        `json:"reasoning_content"`
-	Reasoning        oaFlexString        `json:"reasoning"`
-	ReasoningDetails []oaReasoningDetail `json:"reasoning_details"`
-	ToolCalls        []oaRespToolCall    `json:"tool_calls"`
-}
-
-// oaReasoningDetail is one entry of OpenRouter's reasoning_details array
-// (docs: Reasoning Details API Shape). Only text and summary carry usable
-// prose; encrypted entries are intentionally skipped.
-type oaReasoningDetail struct {
-	Type    string `json:"type"`
-	Text    string `json:"text"`
-	Summary string `json:"summary"`
+	Role             string             `json:"role"`
+	Content          oaFlexContent      `json:"content"`
+	Refusal          oaFlexString       `json:"refusal"`
+	ReasoningContent oaFlexString       `json:"reasoning_content"`
+	Reasoning        oaFlexString       `json:"reasoning"`
+	ReasoningDetails oaReasoningDetails `json:"reasoning_details"`
+	ToolCalls        []oaRespToolCall   `json:"tool_calls"`
 }
 
 // foldReasoning reconciles the documented OpenAI-format reasoning response
 // shapes into one string: reasoning_content (LiteLLM standardized) wins, then
 // the reasoning string alias, then the reasoning_details fold in array order
-// (reasoning.text → text, reasoning.summary → summary, encrypted skipped),
+// (reasoning.text → text, reasoning.summary → summary; the others have no
+// prose and are only replayed),
 // then typed thinking chunks inside array-shaped content (Mistral).
 func foldReasoning(content, reasoning string, details []oaReasoningDetail, chunks string) string {
 	if content != "" {
@@ -503,9 +533,9 @@ func foldReasoning(content, reasoning string, details []oaReasoningDetail, chunk
 	}
 	var b strings.Builder
 	for _, d := range details {
-		part := d.Text
+		part := string(d.Text)
 		if part == "" {
-			part = d.Summary
+			part = string(d.Summary)
 		}
 		if part == "" {
 			continue
@@ -524,6 +554,7 @@ func foldReasoning(content, reasoning string, details []oaReasoningDetail, chunk
 type oaRespChoice struct {
 	Message      oaRespMessage `json:"message"`
 	FinishReason string        `json:"finish_reason"`
+	Error        *oaErrorBody  `json:"error"`
 }
 
 type oaUsageDetails struct {
@@ -531,7 +562,8 @@ type oaUsageDetails struct {
 }
 
 type oaPromptDetails struct {
-	CachedTokens int `json:"cached_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
 }
 
 type oaRespUsage struct {
@@ -550,8 +582,9 @@ type oaRespUsage struct {
 // object yields zero counts instead of failing the response it rides on.
 func (u *oaRespUsage) UnmarshalJSON(b []byte) error {
 	type details struct {
-		ReasoningTokens oaInt `json:"reasoning_tokens"`
-		CachedTokens    oaInt `json:"cached_tokens"`
+		ReasoningTokens  oaInt `json:"reasoning_tokens"`
+		CachedTokens     oaInt `json:"cached_tokens"`
+		CacheWriteTokens oaInt `json:"cache_write_tokens"`
 	}
 	var w struct {
 		PromptTokens            oaInt           `json:"prompt_tokens"`
@@ -586,7 +619,7 @@ func (u *oaRespUsage) UnmarshalJSON(b []byte) error {
 	if t := bytes.TrimSpace(w.PromptTokensDetails); len(t) > 0 && t[0] == '{' {
 		d = details{}
 		if json.Unmarshal(t, &d) == nil {
-			u.PromptTokensDetails = &oaPromptDetails{CachedTokens: int(d.CachedTokens)}
+			u.PromptTokensDetails = &oaPromptDetails{CachedTokens: int(d.CachedTokens), CacheWriteTokens: int(d.CacheWriteTokens)}
 		}
 	}
 	return nil
@@ -646,6 +679,13 @@ func usageFromOpenAI(u *oaRespUsage) Usage {
 		out.PromptTokens -= u.TopCachedTokens
 		out.CacheReadTokens += u.TopCachedTokens
 	}
+	// OpenRouter and Kimi also report the written subset of prompt_tokens.
+	if d := u.PromptTokensDetails; d != nil && d.CacheWriteTokens > 0 && d.CacheWriteTokens <= out.PromptTokens {
+		out.PromptTokens -= d.CacheWriteTokens
+		if out.CacheCreationTokens == 0 {
+			out.CacheCreationTokens = d.CacheWriteTokens
+		}
+	}
 	return out
 }
 
@@ -664,6 +704,19 @@ type oaErrorBody struct {
 	// bare marks an "error" that was a JSON string rather than an object
 	// (Message holds it): only an error when nothing else was returned.
 	bare bool
+}
+
+// isErrorEnvelope reports whether a 2xx body is a JSON object that carries a
+// provider error, whatever its Content-Type says.
+func isErrorEnvelope(body []byte) bool {
+	if b := bytes.TrimSpace(body); len(b) == 0 || b[0] != '{' {
+		return false
+	}
+	var env struct {
+		Error *oaErrorBody `json:"error"`
+	}
+	return json.Unmarshal(body, &env) == nil && env.Error != nil && env.Error.Code != float64(0) &&
+		(env.Error.Message != "" || env.Error.Type != "" || env.Error.Code != nil)
 }
 
 // UnmarshalJSON tolerates a non-object "error" value: "", false, 0 and null
@@ -688,11 +741,11 @@ func mapOpenAIFinishReason(s string) string {
 	switch s {
 	case "stop":
 		return FinishStop
-	case "length":
+	case "length", "model_context_window_exceeded": // the latter: Z.ai, as Anthropic
 		return FinishLength
 	case "tool_calls", "function_call":
 		return FinishToolCalls
-	case "content_filter":
+	case "content_filter", "sensitive": // the latter: Z.ai
 		return FinishContentFilter
 	case "":
 		return ""
@@ -700,6 +753,25 @@ func mapOpenAIFinishReason(s string) string {
 		// Non-canonical reasons never leak into the public vocabulary.
 		return ""
 	}
+}
+
+// oaFailedFinish lists the finish reasons that report a provider failure, not
+// an end: Z.ai network_error, DeepSeek insufficient_system_resource and
+// OpenRouter error. What was generated before is incomplete.
+var oaFailedFinish = map[string]bool{
+	"network_error": true, "insufficient_system_resource": true, "error": true,
+}
+
+// failedFinish is the error for such a finish reason, nil for any other.
+// detail is the choice's own error object (OpenRouter), which says why.
+func failedFinish(reason string, detail *oaErrorBody) error {
+	if !oaFailedFinish[reason] {
+		return nil
+	}
+	if detail != nil && detail.Message != "" {
+		return fmt.Errorf("%w: finish_reason %s: %s", errGenerationFailed, reason, detail.Message)
+	}
+	return fmt.Errorf("%w: finish_reason %s", errGenerationFailed, reason)
 }
 
 // parseOpenAIResponse parses a buffered chat-completions response body.
@@ -717,10 +789,11 @@ func parseOpenAIResponse(body []byte) (*ChatResult, error) {
 	ch := r.Choices[0]
 	res := &ChatResult{
 		Content:          ch.Message.Content.Text,
-		ReasoningContent: foldReasoning(string(ch.Message.ReasoningContent), string(ch.Message.Reasoning), ch.Message.ReasoningDetails, ch.Message.Content.Reasoning),
+		ReasoningContent: foldReasoning(string(ch.Message.ReasoningContent), string(ch.Message.Reasoning), ch.Message.ReasoningDetails.prose, ch.Message.Content.Reasoning),
+		ReasoningDetails: ch.Message.ReasoningDetails.replay(),
 		FinishReason:     mapOpenAIFinishReason(ch.FinishReason),
 		Refusal:          string(ch.Message.Refusal),
-		Meta:             ResponseMeta{ID: r.ID, Model: r.Model},
+		Meta:             ResponseMeta{ID: r.ID, Model: r.Model, StopReason: ch.FinishReason},
 	}
 	for _, tc := range ch.Message.ToolCalls {
 		args := string(tc.Function.Arguments)
@@ -741,18 +814,18 @@ func parseOpenAIResponse(body []byte) (*ChatResult, error) {
 	if r.Usage != nil {
 		res.Usage = usageFromOpenAI(r.Usage)
 	}
-	return res, nil
+	return res, failedFinish(ch.FinishReason, ch.Error)
 }
 
 // ── streaming ────────────────────────────────────────────────────────────
 
 type oaStreamDelta struct {
-	Content          oaFlexContent       `json:"content"`
-	Refusal          oaFlexString        `json:"refusal"`
-	ReasoningContent oaFlexString        `json:"reasoning_content"`
-	Reasoning        oaFlexString        `json:"reasoning"`
-	ReasoningDetails []oaReasoningDetail `json:"reasoning_details"`
-	ToolCalls        []oaStreamToolCall  `json:"tool_calls"`
+	Content          oaFlexContent      `json:"content"`
+	Refusal          oaFlexString       `json:"refusal"`
+	ReasoningContent oaFlexString       `json:"reasoning_content"`
+	Reasoning        oaFlexString       `json:"reasoning"`
+	ReasoningDetails oaReasoningDetails `json:"reasoning_details"`
+	ToolCalls        []oaStreamToolCall `json:"tool_calls"`
 }
 
 type oaStreamToolCall struct {
@@ -767,6 +840,7 @@ type oaStreamToolCall struct {
 type oaStreamChoice struct {
 	Delta        oaStreamDelta `json:"delta"`
 	FinishReason string        `json:"finish_reason"`
+	Error        *oaErrorBody  `json:"error"`
 }
 
 type oaStreamChunk struct {
@@ -793,7 +867,8 @@ func mapOpenAIStreamEvent(data []byte, acc *streamAccum) (deltas []Delta, done b
 	}
 	for _, ch := range c.Choices {
 		d := ch.Delta
-		if r := foldReasoning(string(d.ReasoningContent), string(d.Reasoning), d.ReasoningDetails, d.Content.Reasoning); r != "" {
+		acc.addReasoningDetails(&d.ReasoningDetails)
+		if r := foldReasoning(string(d.ReasoningContent), string(d.Reasoning), d.ReasoningDetails.prose, d.Content.Reasoning); r != "" {
 			acc.reasoning.WriteString(r)
 			deltas = append(deltas, Delta{Kind: DeltaReasoning, Text: r})
 		}
@@ -818,7 +893,11 @@ func mapOpenAIStreamEvent(data []byte, acc *streamAccum) (deltas []Delta, done b
 			call.args.WriteString(args)
 			deltas = append(deltas, Delta{Kind: DeltaToolArgs, Text: args, ToolIndex: call.pos, ToolID: call.id, ToolName: call.name})
 		}
-		if ch.FinishReason != "" {
+		if ch.FinishReason != "" && acc.failed == nil { // a failure is final
+			acc.stopReason = ch.FinishReason
+			// Not returned here: this chunk's deltas and a later usage chunk
+			// still count.
+			acc.failed = failedFinish(ch.FinishReason, ch.Error)
 			acc.finishReason = mapOpenAIFinishReason(ch.FinishReason)
 			if acc.finishReason == FinishStop && len(acc.calls) > 0 {
 				acc.finishReason = FinishToolCalls

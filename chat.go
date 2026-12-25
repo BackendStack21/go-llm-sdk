@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -38,6 +40,10 @@ type learnOnce struct {
 	forceBuffered     atomic.Bool
 	forceResponses    atomic.Bool
 	forceNoneEffort   atomic.Bool
+	// thinkingOff maps a model to the thinking.type it takes for Thinking
+	// "disabled" (absent = "disabled"). Per model, unlike the flags: one
+	// Anthropic provider serves models with different rules.
+	thinkingOff sync.Map
 }
 
 type providerClient struct {
@@ -132,6 +138,19 @@ func (pc *providerClient) idleTimeout() time.Duration {
 // errStreamStop is the internal sentinel for a clean stream end.
 var errStreamStop = errors.New("llm: stream complete")
 
+// maxStreamSize bounds the event payload of one SSE stream. The accumulator
+// keeps the whole generation in memory, so an endless stream would otherwise
+// grow until the deadline. The cap is far above a real generation: SSE
+// framing costs a few hundred bytes per token. A var so tests can shrink it.
+var maxStreamSize = 256 << 20
+
+// errStreamTooLarge ends a stream past maxStreamSize; never retried.
+var errStreamTooLarge = errors.New("llm: stream exceeds the size limit")
+
+// errGenerationFailed marks a 2xx response whose finish reason says the
+// provider gave up mid-generation (see oaFailedFinish).
+var errGenerationFailed = errors.New("llm: provider ended the generation early")
+
 // errPrematureClose marks a 200+SSE stream the provider closed before its
 // completion signal; retryable only before the first delta.
 var errPrematureClose = errors.New("llm: provider closed the stream before completion")
@@ -185,12 +204,13 @@ func validateChatRequest(req *ChatRequest, model string) (string, error) {
 
 // buildChatRequest dispatches format-specific serialization. stream=false
 // yields the buffered request; stream=true the SSE request.
-func (pc *providerClient) buildChatRequest(req *ChatRequest, model string, stream bool) ([]byte, string, error) {
+// thinkingOff: see thinkingOffStep.
+func (pc *providerClient) buildChatRequest(req *ChatRequest, model string, stream bool, thinkingOff string) ([]byte, string, error) {
 	model, err := validateChatRequest(req, model)
 	if err != nil {
 		return nil, "", err
 	}
-	body, url, err := pc.buildFormatBody(req, model, stream)
+	body, url, err := pc.buildFormatBody(req, model, stream, thinkingOff)
 	if err != nil {
 		return nil, "", err
 	}
@@ -199,10 +219,10 @@ func (pc *providerClient) buildChatRequest(req *ChatRequest, model string, strea
 }
 
 // buildFormatBody serializes a validated request in the provider's format.
-func (pc *providerClient) buildFormatBody(req *ChatRequest, model string, stream bool) ([]byte, string, error) {
+func (pc *providerClient) buildFormatBody(req *ChatRequest, model string, stream bool, thinkingOff string) ([]byte, string, error) {
 	switch pc.cfg.Format {
 	case FormatAnthropic:
-		body, err := buildAnthropicRequestQ(req, model, stream, pc.cfg.Quirks)
+		body, err := buildAnthropicRequestQ(req, model, stream, pc.cfg.Quirks, thinkingOff)
 		return body, pc.base + "/v1/messages", err
 	case FormatGemini:
 		body, err := buildGeminiRequest(req, model, stream)
@@ -226,7 +246,7 @@ func (pc *providerClient) buildFormatBody(req *ChatRequest, model string, stream
 			return body, pc.base + "/responses", err
 		}
 		oa := buildOpenAIRequest(pc.cfg, req, model, stream, !pc.learn.dropStreamOptions.Load())
-		if pc.learn.forceNoneEffort.Load() && len(req.Tools) > 0 {
+		if pc.learn.forceNoneEffort.Load() && len(req.Tools) > 0 && pc.cfg.Quirks.effortNoneAllowed(model) {
 			oa = reasoningEffortNonePatched(oa)
 		}
 		body, err := json.Marshal(oa)
@@ -336,12 +356,21 @@ func (pc *providerClient) httpError(status int, body []byte) *APIError {
 	case FormatAnthropic:
 		var eb struct {
 			Error struct {
-				Type    string `json:"type"`
-				Message string `json:"message"`
+				Type    string          `json:"type"`
+				Message string          `json:"message"`
+				Details json.RawMessage `json:"details"`
 			} `json:"error"`
 		}
 		if json.Unmarshal(body, &eb) == nil && eb.Error.Message != "" {
 			msg, code = eb.Error.Message, eb.Error.Type
+			// A spend cap arrives as an ordinary rate_limit_error; only the
+			// details tell them apart.
+			var d struct {
+				ErrorCode string `json:"error_code"`
+			}
+			if json.Unmarshal(eb.Error.Details, &d) == nil && d.ErrorCode == anthropicSpendLimitCode {
+				code = d.ErrorCode
+			}
 		}
 	case FormatGemini:
 		var eb struct {
@@ -352,6 +381,11 @@ func (pc *providerClient) httpError(status int, body []byte) *APIError {
 		}
 		if json.Unmarshal(body, &eb) == nil && eb.Error.Message != "" {
 			msg, code = eb.Error.Message, eb.Error.Status
+		}
+		// A daily quota outlasts any ladder; the per-minute ones, with the
+		// same message, do not.
+		if status == http.StatusTooManyRequests && geminiDailyQuota(body) {
+			e.Retryable = false
 		}
 	default:
 		// OpenAI's canonical envelope nests the error object; some gateways
@@ -374,18 +408,31 @@ func (pc *providerClient) httpError(status int, body []byte) *APIError {
 			case e != nil:
 				msg = string(e.Message)
 			}
-			code, _ = c.(string)
+			switch v := c.(type) {
+			case string:
+				code = v
+			case float64:
+				// A provider's own code (Z.ai 1308), not a repeated HTTP status.
+				if v >= 1000 && v < 1e6 {
+					code = strconv.Itoa(int(v))
+				}
+			}
+			// Kimi names an exhausted account in the error type only.
+			if code == "" && env.Error != nil && env.Error.Type == kimiQuotaExhaustedCode {
+				code = kimiQuotaExhaustedCode
+			}
 		}
 	}
 	if msg == "" && len(body) > 0 {
 		b := body
-		if len(b) > maxErrorBodyPreview {
-			b = b[:maxErrorBodyPreview]
+		// Mask before cutting: a key split by the cut would survive in part.
+		msg = pc.redact(string(b))
+		if len(msg) > maxErrorBodyPreview {
+			msg = msg[:maxErrorBodyPreview]
 		}
-		msg = string(b)
 	}
-	e.Message, e.Code = msg, code
-	if e.Status == http.StatusTooManyRequests && billingExhausted(e) {
+	e.Message, e.Code = pc.redact(msg), pc.redact(code)
+	if billingExhausted(e) {
 		// Permanent billing/resource exhaustion: never retryable — fail
 		// fast instead of burning the backoff ladder.
 		e.Retryable = false
@@ -393,34 +440,13 @@ func (pc *providerClient) httpError(status int, body []byte) *APIError {
 	return e
 }
 
-// post sends one HTTP request and reads the full body (capped). Non-2xx
-// responses return an *APIError with the Retry-After hint alongside.
+// post sends one JSON request and reads the full body (see exchange).
 func (pc *providerClient) post(ctx context.Context, client *http.Client, url string, body []byte) (data []byte, hdr http.Header, ra time.Duration, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, nil, 0, &ConfigError{Msg: "build request: " + err.Error()}
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	pc.setHeaders(req.Header, reqHeadersFrom(ctx))
-
-	resp, err := doObserved(ctx, client, req)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err = io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	if len(data) > maxResponseSize {
-		return nil, nil, 0, terminal(fmt.Errorf("llm: response exceeds %d bytes", maxResponseSize))
-	}
-	ra = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return data, resp.Header, ra, pc.httpError(resp.StatusCode, data)
-	}
-	return data, resp.Header, ra, nil
+	return pc.exchange(ctx, client, httpExchange{
+		method: http.MethodPost, url: url, body: body,
+		ctype: "application/json", accept: "application/json",
+		limit: maxResponseSize, what: "response",
+	})
 }
 
 // ── error classification helpers ─────────────────────────────────────────
@@ -475,19 +501,62 @@ func streamRejected(e *APIError) bool {
 	return false
 }
 
+// anthropicSpendLimitCode is error.details.error_code of a 429 raised by a
+// workspace or organization spend limit, which resets monthly.
+const anthropicSpendLimitCode = "enforced_spend_limit_reached"
+
+// kimiQuotaExhaustedCode is the error.type of a Kimi 429 raised by an empty
+// balance; plain rate limits use rate_limit_reached_error.
+const kimiQuotaExhaustedCode = "exceeded_current_quota_error"
+
 // billingExhausted reports whether a 429 is really a permanent
 // billing/resource failure (e.g. Z.ai "Insufficient balance or no resource
-// package", OpenAI "insufficient_quota"). Only a recharge fixes it, so
-// running the full backoff ladder is wasted time.
+// package", OpenAI "insufficient_quota", Anthropic's enforced spend limit).
+// Only a recharge or a raised limit fixes it, so running the full backoff
+// ladder is wasted time. Z.ai's plan limits (a 13xx code and "Usage limit
+// reached … will reset at …") last hours or days, which no ladder outlives
+// either.
 func billingExhausted(e *APIError) bool {
 	if e == nil || e.Status != http.StatusTooManyRequests {
 		return false
+	}
+	switch e.Code {
+	case "insufficient_quota", anthropicSpendLimitCode, kimiQuotaExhaustedCode:
+		return true
 	}
 	m := strings.ToLower(e.Message)
 	return strings.Contains(m, "insufficient balance") ||
 		strings.Contains(m, "insufficient_quota") ||
 		strings.Contains(m, "no resource package") ||
-		strings.Contains(m, "exceeded your current quota")
+		// Gemini words its per-minute limits like OpenAI's empty balance.
+		(e.Code != "RESOURCE_EXHAUSTED" && strings.Contains(m, "exceeded your current quota")) ||
+		(len(e.Code) == 4 && strings.HasPrefix(e.Code, "13") &&
+			(strings.Contains(m, "usage limit") || strings.Contains(m, "limit will reset at")))
+}
+
+// geminiDailyQuota reports whether a Gemini 429 names a per-day quota in its
+// QuotaFailure detail.
+func geminiDailyQuota(body []byte) bool {
+	var eb struct {
+		Error struct {
+			Details []struct {
+				Violations []struct {
+					QuotaID string `json:"quotaId"`
+				} `json:"violations"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &eb) != nil {
+		return false
+	}
+	for _, d := range eb.Error.Details {
+		for _, v := range d.Violations {
+			if strings.Contains(v.QuotaID, "PerDay") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ── buffered chat ────────────────────────────────────────────────────────
@@ -505,8 +574,10 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 	ctx, cancel := context.WithTimeout(ctx, pc.requestTimeout())
 	defer cancel()
 	var res *ChatResult
+	off := pc.newThinkingOffStep(req, model)
 	err := pc.withRetry(ctx, func() (time.Duration, error) {
-		body, url, err := pc.buildChatRequest(req, model, false)
+		res = nil
+		body, url, err := pc.buildChatRequest(req, model, false, off.value())
 		if err != nil {
 			return 0, terminal(err)
 		}
@@ -514,13 +585,27 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 		if err != nil {
 			return ra, err
 		}
+		off.accepted()
 		res, err = pc.parseResponse(data, url, pc.jsonTool(req))
 		res.withHeaderMeta(hdr)
+		if errors.Is(err, errGenerationFailed) && res.empty() {
+			res = nil
+			return 0, err // nothing was generated: retry like a transport error
+		}
 		return 0, terminal(err)
-	}, func(apiErr *APIError) bool {
-		return pc.learnFromChatError(req, apiErr)
+	}, func(apiErr *APIError) learnAction {
+		switch {
+		case off.rejected(apiErr):
+			return learnRetryFree
+		case pc.learnFromChatError(req, model, apiErr):
+			return learnRetry
+		}
+		return learnNone
 	})
 	if err != nil {
+		if errors.Is(err, errGenerationFailed) {
+			return res, err // what was generated before the provider gave up
+		}
 		return nil, err
 	}
 	return res, nil
@@ -528,7 +613,7 @@ func (pc *providerClient) call(ctx context.Context, req *ChatRequest, model stri
 
 // learnFromChatError engages the buffered path's learn-once fallbacks for
 // a 400 and reports whether the request should be retried immediately.
-func (pc *providerClient) learnFromChatError(req *ChatRequest, apiErr *APIError) bool {
+func (pc *providerClient) learnFromChatError(req *ChatRequest, model string, apiErr *APIError) bool {
 	if apiErr.Status != http.StatusBadRequest || len(req.Tools) == 0 {
 		return false
 	}
@@ -538,13 +623,22 @@ func (pc *providerClient) learnFromChatError(req *ChatRequest, apiErr *APIError)
 		// Completions; retry on /responses so reasoning stays on.
 		pc.engageLearn(&pc.learn.forceResponses, LearnResponses, apiErr)
 		return true
-	case !pc.learn.forceNoneEffort.Load() && reasoningEffortRejected(apiErr):
+	case !pc.learn.forceNoneEffort.Load() && pc.learnsNoneEffort(req, model) && reasoningEffortRejected(apiErr):
 		// Learn the constraint once; retry immediately with effort pinned
 		// to "none".
 		pc.engageLearn(&pc.learn.forceNoneEffort, LearnNoneEffort, apiErr)
 		return true
 	}
 	return false
+}
+
+// learnsNoneEffort reports whether pinning reasoning_effort to "none" can
+// help this request's model: one that always thinks rejects that value too.
+func (pc *providerClient) learnsNoneEffort(req *ChatRequest, model string) bool {
+	if model == "" {
+		model = req.Model
+	}
+	return pc.cfg.Quirks.effortNoneAllowed(model)
 }
 
 // jsonTool is the Anthropic JSON-mode tool for req ("" elsewhere).
@@ -558,6 +652,11 @@ func (pc *providerClient) jsonTool(req *ChatRequest) string {
 // parseResponse dispatches format-specific buffered parsing. jsonTool
 // names the Anthropic JSON-mode tool to fold into Content ("" = off).
 func (pc *providerClient) parseResponse(data []byte, url, jsonTool string) (*ChatResult, error) {
+	res, err := pc.parseFormatResponse(data, url, jsonTool)
+	return res, pc.redactErr(err) // a 2xx error envelope is provider text too
+}
+
+func (pc *providerClient) parseFormatResponse(data []byte, url, jsonTool string) (*ChatResult, error) {
 	switch pc.cfg.Format {
 	case FormatAnthropic:
 		res, err := parseAnthropicResponse(data)
@@ -612,6 +711,7 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 		rateErr *APIError
 		rateRA  time.Duration
 	)
+	off := pc.newThinkingOffStep(req, model)
 	for attempt := 0; attempt < n; attempt++ {
 		if err := deadlineCtx.Err(); err != nil {
 			break
@@ -621,7 +721,7 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 			// this call's remaining budget, never a fresh one.
 			return pc.call(deadlineCtx, req, model)
 		}
-		body, url, err := pc.buildChatRequest(req, model, true)
+		body, url, err := pc.buildChatRequest(req, model, true, off.value())
 		if err != nil {
 			return nil, err
 		}
@@ -630,7 +730,14 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 			attemptMapper = mapResponsesStreamEvent
 		}
 
-		out := pc.attemptStream(deadlineCtx, url, body, attemptMapper, onDelta, len(req.Tools) > 0, pc.jsonTool(req))
+		out := pc.attemptStream(deadlineCtx, url, body, attemptMapper, onDelta, len(req.Tools) > 0, len(req.Tools) > 0 && pc.learnsNoneEffort(req, model), pc.jsonTool(req))
+		if out.apiErr != nil && !out.learnRetry && off.rejected(out.apiErr) {
+			out.learnRetry = true
+			n++ // a free retry, see learnRetryFree
+		}
+		if out.result != nil {
+			off.accepted()
+		}
 		switch {
 		case out.bufferedResponse:
 			// A successful HTTP response already contains this generation.
@@ -678,6 +785,9 @@ func (pc *providerClient) callStream(ctx context.Context, req *ChatRequest, mode
 			return nil, out.apiErr
 		case out.apiErr != nil:
 			pc.emitAttempt(deadlineCtx, out.apiErr, 0)
+			if out.apiErr.Status == http.StatusTooManyRequests {
+				return nil, unretried429(out.apiErr, attempt+1, out.retryAfter)
+			}
 			return nil, out.apiErr
 		case out.err != nil && permanentError(out.err):
 			// Retrying cannot help (unbuildable request, certificate that
@@ -725,26 +835,25 @@ func (o *streamOutcome) success() bool {
 }
 
 // attemptStream performs one streaming attempt. learnEffort enables the
-// reasoning_effort learn-once trigger (set when the request carries tools).
-func (pc *providerClient) attemptStream(ctx context.Context, url string, body []byte, mapper streamEventMapper, onDelta func(Delta) error, learnEffort bool, jsonTool string) streamOutcome {
-	req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+// /responses learn-once trigger (set when the request carries tools) and
+// learnNone the reasoning_effort one (also requires a model that takes "none").
+func (pc *providerClient) attemptStream(ctx context.Context, url string, body []byte, mapper streamEventMapper, onDelta func(Delta) error, learnEffort, learnNone bool, jsonTool string) streamOutcome {
+	req, rerr := pc.newRequest(ctx, httpExchange{
+		method: http.MethodPost, url: url, body: body,
+		ctype: "application/json", accept: "text/event-stream",
+	})
 	if rerr != nil {
-		return streamOutcome{err: &ConfigError{Msg: "build request: " + rerr.Error()}}
+		return streamOutcome{err: rerr}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	pc.setHeaders(req.Header, reqHeadersFrom(ctx))
 
 	resp, derr := doObserved(ctx, pc.streamHTTP, req)
 	if derr != nil {
-		return streamOutcome{err: derr} // transport error: retryable
+		return streamOutcome{err: pc.redactErr(derr)} // transport error: retryable
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		ra := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		e := pc.httpError(resp.StatusCode, data)
+		_, e, ra := pc.errorResponse(resp)
 		switch {
 		case streamOptionsRejected(e):
 			pc.engageLearn(&pc.learn.dropStreamOptions, LearnDropStreamOpts, e)
@@ -752,7 +861,7 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 		case learnEffort && !pc.learn.forceResponses.Load() && responsesRequired(e):
 			pc.engageLearn(&pc.learn.forceResponses, LearnResponses, e)
 			return streamOutcome{learnRetry: true, apiErr: e}
-		case learnEffort && !pc.learn.forceNoneEffort.Load() && reasoningEffortRejected(e):
+		case learnNone && !pc.learn.forceNoneEffort.Load() && reasoningEffortRejected(e):
 			pc.engageLearn(&pc.learn.forceNoneEffort, LearnNoneEffort, e)
 			return streamOutcome{learnRetry: true, apiErr: e}
 		case streamRejected(e):
@@ -767,13 +876,25 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 	// mislabels it, the body's own framing does (SSE can never be mistaken for
 	// a JSON document, nor the reverse).
 	rd := newSSEReader(resp.Body)
-	ctype := resp.Header.Get("Content-Type")
-	sse := isEventStream(ctype)
-	var sniffErr error
-	if !sse {
-		sse, sniffErr = sniffSSE(rd)
+	ctype := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	declared := isEventStream(ctype)
+	idle := time.Duration(0)
+	if declared {
+		// Any other response may be a buffered one, silent while it
+		// generates: cutting it off would lose it and bill a second one.
+		idle = pc.idleTimeout()
 	}
-	if !sse && (sniffErr == nil || strings.TrimSpace(ctype) != "") {
+	sse, sniffErr := sniffStream(rd, resp.Body, idle)
+	if errors.Is(sniffErr, ErrIdleTimeout) {
+		return streamOutcome{err: sniffErr} // nothing received: retryable
+	}
+	if declared {
+		// Only a JSON object overrules the declared type; anything else,
+		// a read error included, is the SSE parser's to judge.
+		first, _ := rd.Peek(1)
+		sse = sniffErr != nil || string(first) != "{"
+		sniffErr = nil
+	} else if !sse && (sniffErr == nil || ctype != "") {
 		// Learn buffered mode for later requests: the provider declared
 		// another type, or the body itself is not SSE. A response with no
 		// Content-Type whose body ended or failed before a decisive byte
@@ -804,13 +925,17 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 
 	acc := newStreamAccum()
 	acc.jsonTool = jsonTool
+	received := 0
 	perr := pumpSSE(ctx, rd, pc.idleTimeout(), func(data []byte) error {
+		if received += len(data); received > maxStreamSize {
+			return errStreamTooLarge
+		}
 		if string(bytes.TrimSpace(data)) == "[DONE]" {
 			return errStreamStop
 		}
 		deltas, done, merr := mapper(data, acc)
 		if merr != nil {
-			return merr
+			return pc.redactErr(merr)
 		}
 		for _, d := range deltas {
 			acc.emitted = true
@@ -824,6 +949,14 @@ func (pc *providerClient) attemptStream(ctx context.Context, url string, body []
 		return nil
 	})
 
+	if acc.failed != nil {
+		failed := pc.redactErr(acc.failed)
+		if perr == nil || errors.Is(perr, errStreamStop) {
+			perr = failed
+		} else {
+			perr = fmt.Errorf("%w (then: %w)", failed, perr)
+		}
+	}
 	switch {
 	case perr == nil, errors.Is(perr, errStreamStop):
 		// A bare [DONE] (nothing emitted, no finish) is an empty premature
@@ -879,7 +1012,7 @@ type toolCallAccum struct {
 // thinkingAccum assembles one signed reasoning segment (ThinkingBlock).
 type thinkingAccum struct {
 	text     strings.Builder
-	sig      string
+	sig      strings.Builder
 	redacted string
 }
 
@@ -895,15 +1028,22 @@ type streamAccum struct {
 	thinking          []*thinkingAccum
 	thinkingIndex     map[int]*thinkingAccum
 	finishReason      string
-	sawFinish         bool // provider sent a completion signal (even an unmapped one)
+	stopReason        string // provider's own stop reason, verbatim
+	failed            error  // the finish reason reported a provider failure
+	sawFinish         bool   // provider sent a completion signal (even an unmapped one)
 	usage             Usage
-	emitted           bool   // any delta delivered to the consumer
-	thinkingSignature string // legacy single signature (last block's)
-	jsonTool          string // Anthropic JSON-mode synthetic tool name ("" = off)
-	jsonBlock         int    // content-block index of the JSON-mode tool_use (-1 = none)
-	jsonWritten       bool   // JSON-mode tool input produced any content
-	lastToolKey       int    // OpenAI-format: provider key of the most recent tool-call delta
-	metaID, metaModel string // provider-reported response id / model
+	emitted           bool                    // any delta delivered to the consumer
+	thinkingSignature string                  // legacy single signature (last block's)
+	signedBlock       *thinkingAccum          // last block that received a signature delta
+	layout            []BlockRef              // blocks in arrival order (see finishLayout)
+	layoutOrder       []BlockKind             // the format's default order; nil = format has no layout
+	textIndex         int                     // provider index of the text block being accumulated
+	jsonTool          string                  // Anthropic JSON-mode synthetic tool name ("" = off)
+	jsonBlock         int                     // content-block index of the JSON-mode tool_use (-1 = none)
+	jsonWritten       bool                    // JSON-mode tool input produced any content
+	lastToolKey       int                     // OpenAI-format: provider key of the most recent tool-call delta
+	metaID, metaModel string                  // provider-reported response id / model
+	details           []*reasoningDetailAccum // OpenAI-format reasoning_details, in order
 }
 
 func newStreamAccum() *streamAccum {
@@ -941,6 +1081,7 @@ func (a *streamAccum) call(idx int) *toolCallAccum {
 	c := &toolCallAccum{pos: len(a.calls)}
 	a.callIndex[idx] = c
 	a.calls = append(a.calls, c)
+	a.layout = append(a.layout, BlockRef{Kind: BlockToolCall})
 	a.nextCallKey = max(a.nextCallKey, idx+1)
 	return c
 }
@@ -976,7 +1117,23 @@ func (a *streamAccum) block(idx int) *thinkingAccum {
 	b := &thinkingAccum{}
 	a.thinkingIndex[idx] = b
 	a.thinking = append(a.thinking, b)
+	a.layout = append(a.layout, BlockRef{Kind: BlockThinking})
 	return b
+}
+
+// addText appends content belonging to the provider block idx, opening a
+// new text block whenever the index changes.
+func (a *streamAccum) addText(idx int, s string) {
+	if s == "" {
+		return
+	}
+	a.content.WriteString(s)
+	if n := len(a.layout); n > 0 && a.layout[n-1].Kind == BlockText && a.textIndex == idx {
+		a.layout[n-1].Len += len(s)
+		return
+	}
+	a.layout = append(a.layout, BlockRef{Kind: BlockText, Len: len(s)})
+	a.textIndex = idx
 }
 
 // noteMeta records the first non-empty provider id/model seen.
@@ -1001,14 +1158,21 @@ func (a *streamAccum) result() *ChatResult {
 		Content:           a.content.String(),
 		ReasoningContent:  a.reasoning.String(),
 		ThinkingSignature: a.thinkingSignature,
+		ReasoningDetails:  a.reasoningDetails(),
 		FinishReason:      a.finishReason,
 		Usage:             a.usage,
 		Refusal:           a.refusal.String(),
-		Meta:              ResponseMeta{ID: a.metaID, Model: a.metaModel},
+		Meta:              ResponseMeta{ID: a.metaID, Model: a.metaModel, StopReason: a.stopReason},
+	}
+	if a.signedBlock != nil {
+		res.ThinkingSignature = a.signedBlock.sig.String()
+	}
+	if a.layoutOrder != nil && a.jsonBlock < 0 {
+		res.Layout = finishLayout(a.layout, a.layoutOrder)
 	}
 	res.FinishReason = refusalFinish(res.FinishReason, res.Refusal)
 	for _, b := range a.thinking {
-		res.ThinkingBlocks = append(res.ThinkingBlocks, ThinkingBlock{Text: b.text.String(), Signature: b.sig, Redacted: b.redacted})
+		res.ThinkingBlocks = append(res.ThinkingBlocks, ThinkingBlock{Text: b.text.String(), Signature: b.sig.String(), Redacted: b.redacted})
 	}
 	if a.jsonBlock >= 0 && !a.jsonWritten {
 		res.Content += "{}" // JSON-mode tool with empty input, as buffered

@@ -131,7 +131,7 @@ func TestChatRequestExtra(t *testing.T) {
 	for i, extra := range bad {
 		r := &ChatRequest{Messages: []Message{{Role: RoleUser, Content: "x"}}, Extra: extra}
 		pc := newProviderClient(ProviderConfig{ID: "x", Format: FormatOpenAI, BaseURL: "https://x"}, nil, nil)
-		_, _, err := pc.buildChatRequest(r, "m", false)
+		_, _, err := pc.buildChatRequest(r, "m", false, anthropicOffDisabled)
 		var ce *ConfigError
 		if !errors.As(err, &ce) {
 			t.Errorf("case %d: err = %v, want ConfigError", i, err)

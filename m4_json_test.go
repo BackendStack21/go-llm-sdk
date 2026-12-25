@@ -84,15 +84,15 @@ func TestM4_NativeJSONWireShape(t *testing.T) {
 		{"schema without name", &ChatRequest{Messages: msgs, ResponseFormat: &ResponseFormat{Type: ResponseJSONSchema, Schema: testSchema}},
 			`{"format":{"type":"json_schema","schema":` + string(testSchema) + `}}`, 0, "", ""},
 		{"merged with effort", &ChatRequest{Messages: msgs, Thinking: "high", ResponseFormat: schemaRF},
-			`{"effort":"high","format":{"type":"json_schema","schema":` + string(testSchema) + `}}`, 0, "", `{"type":"adaptive"}`},
+			`{"effort":"high","format":{"type":"json_schema","schema":` + string(testSchema) + `}}`, 0, "", `{"type":"adaptive","display":"summarized"}`},
 		{"thinking enabled (no effort)", &ChatRequest{Messages: msgs, Thinking: "enabled", ResponseFormat: schemaRF},
-			`{"format":{"type":"json_schema","schema":` + string(testSchema) + `}}`, 0, "", `{"type":"adaptive"}`},
+			`{"format":{"type":"json_schema","schema":` + string(testSchema) + `}}`, 0, "", `{"type":"adaptive","display":"summarized"}`},
 		{"with tools", &ChatRequest{Messages: msgs, Tools: []ToolDef{{Name: "f", Parameters: json.RawMessage(`{"type":"object"}`)}}, ResponseFormat: schemaRF},
 			`{"format":{"type":"json_schema","schema":` + string(testSchema) + `}}`, 1, "", ""},
 		{"with auto ToolChoice", &ChatRequest{Messages: msgs, Tools: []ToolDef{{Name: "f"}}, ToolChoice: &ToolChoice{Mode: ToolChoiceAuto}, ResponseFormat: schemaRF},
 			`{"format":{"type":"json_schema","schema":` + string(testSchema) + `}}`, 1, `{"type":"auto"}`, ""},
 		{"with forced ToolChoice and adaptive thinking", &ChatRequest{Messages: msgs, Tools: []ToolDef{{Name: "f"}}, ToolChoice: &ToolChoice{Mode: ToolChoiceRequired}, Thinking: "low", ResponseFormat: schemaRF},
-			`{"effort":"low","format":{"type":"json_schema","schema":` + string(testSchema) + `}}`, 1, `{"type":"any"}`, `{"type":"adaptive"}`},
+			`{"effort":"low","format":{"type":"json_schema","schema":` + string(testSchema) + `}}`, 1, `{"type":"any"}`, `{"type":"adaptive","display":"summarized"}`},
 		{"non-object schema passes through", &ChatRequest{Messages: msgs, ResponseFormat: &ResponseFormat{Type: ResponseJSONSchema, Schema: json.RawMessage(`{"type":"array"}`)}},
 			`{"format":{"type":"json_schema","schema":{"type":"array"}}}`, 0, "", ""},
 		{"legacy budget keeps JSON, no effort", &ChatRequest{Messages: msgs, Thinking: "high", ThinkingBudget: 2000, ResponseFormat: schemaRF},
@@ -175,7 +175,7 @@ func TestM4_ExtraOverridesOutputConfig(t *testing.T) {
 		if body["service_tier"] != "auto" {
 			t.Errorf("stream=%v: other Extra keys must merge: %v", stream, body)
 		}
-		jsonEq(t, "thinking untouched", body["thinking"], `{"type":"adaptive"}`)
+		jsonEq(t, "thinking untouched", body["thinking"], `{"type":"adaptive","display":"summarized"}`)
 	}
 	// Extra can also supply output_config when the SDK builds none.
 	plain := &ChatRequest{Messages: []Message{{Role: RoleUser, Content: "x"}},

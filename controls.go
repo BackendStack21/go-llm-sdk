@@ -277,6 +277,7 @@ func foldAnthropicJSON(res *ChatResult, name string) {
 		return
 	}
 	res.ToolCalls = kept
+	res.Layout = nil // the tool block became content
 	if res.FinishReason == FinishToolCalls && len(kept) == 0 {
 		res.FinishReason = FinishStop
 	}

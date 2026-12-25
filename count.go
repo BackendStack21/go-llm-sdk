@@ -45,7 +45,15 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 	if herr != nil {
 		return 0, herr
 	}
-	body, url, err := pc.buildCountRequest(req, model)
+	if req.Extra != nil {
+		// Extra is not sent, so it must not steer the fallbacks either.
+		r := *req
+		r.Extra = nil
+		req = &r
+	}
+	step := pc.newThinkingOffStep(req, model)
+	off := step.value()
+	body, url, err := pc.buildCountRequest(req, model, off)
 	if err != nil {
 		return 0, err
 	}
@@ -54,26 +62,38 @@ func (pc *providerClient) countTokens(ctx context.Context, req *ChatRequest, mod
 	defer cancel()
 	var n int
 	err = pc.withRetry(ctx, func() (time.Duration, error) {
+		if now := step.value(); now != off {
+			off = now // the previous attempt's value was rejected: rebuild
+			if body, url, err = pc.buildCountRequest(req, model, off); err != nil {
+				return 0, terminal(err)
+			}
+		}
 		data, _, ra, err := pc.post(ctx, pc.buffered(), url, body)
 		if err != nil {
 			return ra, err
 		}
+		step.accepted()
 		v, perr := pc.parseCountResponse(data)
 		if perr != nil {
 			return 0, terminal(&APIError{Provider: pc.cfg.ID, Status: http.StatusOK, Message: perr.Error()})
 		}
 		n = v
 		return 0, nil
-	}, nil)
+	}, func(apiErr *APIError) learnAction {
+		if step.rejected(apiErr) {
+			return learnRetryFree
+		}
+		return learnNone
+	})
 	if err != nil {
 		return 0, err
 	}
 	return n, nil
 }
 
-func (pc *providerClient) buildCountRequest(req *ChatRequest, model string) ([]byte, string, error) {
+func (pc *providerClient) buildCountRequest(req *ChatRequest, model, thinkingOff string) ([]byte, string, error) {
 	if pc.cfg.Format == FormatAnthropic {
-		full, err := buildAnthropicRequestQ(req, model, false, pc.cfg.Quirks)
+		full, err := buildAnthropicRequestQ(req, model, false, pc.cfg.Quirks, thinkingOff)
 		if err != nil {
 			return nil, "", err
 		}

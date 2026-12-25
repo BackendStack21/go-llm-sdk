@@ -58,11 +58,11 @@ func TestResponseFormat_JSONSchemaQuirk(t *testing.T) {
 	pc := newProviderClient(deepseek, nil, nil)
 	req := &ChatRequest{Messages: []Message{{Role: RoleUser, Content: "x"}}, ResponseFormat: &ResponseFormat{Type: ResponseJSONSchema, Schema: testSchema}}
 	var ce *ConfigError
-	if _, _, err := pc.buildChatRequest(req, "deepseek-chat", false); !errors.As(err, &ce) {
+	if _, _, err := pc.buildChatRequest(req, "deepseek-chat", false, anthropicOffDisabled); !errors.As(err, &ce) {
 		t.Errorf("json_schema on deepseek: err = %v", err)
 	}
 	req.ResponseFormat = &ResponseFormat{Type: ResponseJSONObject}
-	if _, _, err := pc.buildChatRequest(req, "deepseek-chat", false); err != nil {
+	if _, _, err := pc.buildChatRequest(req, "deepseek-chat", false, anthropicOffDisabled); err != nil {
 		t.Errorf("json_object on deepseek: %v", err)
 	}
 }
@@ -207,7 +207,7 @@ func TestChatRequestExtra_StructuralKeysReserved(t *testing.T) {
 		r := &ChatRequest{Messages: []Message{{Role: RoleUser, Content: "x"}}, Extra: map[string]any{k: []any{}}}
 		pc := newProviderClient(ProviderConfig{ID: "x", Format: FormatOpenAI, BaseURL: "https://x"}, nil, nil)
 		var ce *ConfigError
-		if _, _, err := pc.buildChatRequest(r, "m", false); !errors.As(err, &ce) {
+		if _, _, err := pc.buildChatRequest(r, "m", false, anthropicOffDisabled); !errors.As(err, &ce) {
 			t.Errorf("Extra[%q]: err = %v, want ConfigError", k, err)
 		}
 	}

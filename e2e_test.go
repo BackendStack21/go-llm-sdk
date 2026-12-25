@@ -85,7 +85,7 @@ type e2eTarget struct {
 }
 
 var e2eTargets = []e2eTarget{
-	{id: "deepseek", baseURL: "", keyEnv: "DEEPSEEK_API_KEY", model: "deepseek-chat", tools: true, streamUsage: true},
+	{id: "deepseek", baseURL: "", keyEnv: "DEEPSEEK_API_KEY", model: "deepseek-flash", tools: true, streamUsage: true},
 	{id: "openrouter", baseURL: "https://openrouter.ai/api/v1", format: FormatOpenAI, keyEnv: "OPENROUTER_API_KEY", model: "openai/gpt-4o-mini", tools: true},
 	{id: "zai", baseURL: "", keyEnv: "ZAI_API_KEY", model: "glm-5-turbo", tools: true},
 }

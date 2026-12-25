@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 )
@@ -92,30 +91,15 @@ func cloneModels(in []Model) []Model {
 
 // get performs a GET with auth headers and a bounded body read.
 func (pc *providerClient) get(ctx context.Context, url string) ([]byte, time.Duration, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, 0, &ConfigError{Msg: "build request: " + err.Error()}
+	data, _, ra, err := pc.exchange(ctx, pc.buffered(), httpExchange{
+		method: http.MethodGet, url: url, accept: "application/json",
+		limit: maxModelsResponseSize, what: "models response", noPerCall: true,
+	})
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		err = &retryAfterError{err: err, ra: ra}
 	}
-	req.Header.Set("Accept", "application/json")
-	pc.setHeaders(req.Header, nil)
-
-	resp, err := doObserved(ctx, pc.buffered(), req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsResponseSize+1))
-	if err != nil {
-		return nil, 0, err
-	}
-	if len(data) > maxModelsResponseSize {
-		return nil, 0, terminal(fmt.Errorf("llm: models response exceeds %d bytes", maxModelsResponseSize))
-	}
-	ra := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return data, ra, &retryAfterError{err: pc.httpError(resp.StatusCode, data), ra: ra}
-	}
-	return data, ra, nil
+	return data, ra, err
 }
 
 // ── OpenAI-format model listing ──────────────────────────────────────────
@@ -126,6 +110,10 @@ type oaModelEntry struct {
 	ContextLength int    `json:"context_length"`   // OpenRouter, Together, some providers
 	MaxContext    int    `json:"max_context"`      // fallback field name
 	MaxInput      int    `json:"max_input_tokens"` // common alternative
+	// OpenRouter.
+	Name                oaFlexString    `json:"name"`
+	TopProvider         json.RawMessage `json:"top_provider"`
+	SupportedParameters json.RawMessage `json:"supported_parameters"`
 }
 
 type oaModelsResponse struct {
@@ -153,10 +141,22 @@ func listModelsOpenAI(ctx context.Context, pc *providerClient) ([]Model, error) 
 		if len(entries) == 0 {
 			entries = r.Models
 		}
+		if len(entries) == 0 && isErrorEnvelope(data) {
+			return nil, terminal(pc.httpError(http.StatusOK, data)) // not an empty (cached) list
+		}
 	}
 	out := make([]Model, 0, len(entries))
 	for _, m := range entries {
-		mm := Model{ID: m.ID}
+		mm := Model{ID: m.ID, DisplayName: string(m.Name)}
+		var top struct {
+			MaxCompletionTokens oaInt `json:"max_completion_tokens"`
+		}
+		if json.Unmarshal(m.TopProvider, &top) == nil {
+			mm.MaxOutputTokens = int(top.MaxCompletionTokens)
+		}
+		if json.Unmarshal(m.SupportedParameters, &mm.Capabilities) != nil {
+			mm.Capabilities = nil // absent or another shape: unknown
+		}
 		if m.CreatedAt > 0 {
 			mm.CreatedAt = time.Unix(m.CreatedAt, 0).UTC()
 		}

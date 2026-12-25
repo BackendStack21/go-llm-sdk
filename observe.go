@@ -2,8 +2,9 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"net/http"
-	"strings"
+	neturl "net/url"
 	"time"
 )
 
@@ -65,16 +66,27 @@ func (pc *providerClient) withAttempts(ctx context.Context, op, model string) co
 func doObserved(ctx context.Context, c *http.Client, req *http.Request) (*http.Response, error) {
 	r := attemptRecFrom(ctx)
 	if r == nil {
-		return c.Do(req)
+		return doHiding(c, req)
 	}
 	t0 := time.Now()
-	resp, err := c.Do(req)
+	resp, err := doHiding(c, req)
 	r.sent = true
 	r.latency = max(time.Since(t0), 1)
 	r.status, r.reqID = 0, ""
 	if resp != nil {
 		r.status = resp.StatusCode
 		r.reqID = parseResponseMeta(resp.Header).RequestID
+	}
+	return resp, err
+}
+
+// doHiding is c.Do with the request URL's userinfo removed from the error:
+// net/http masks the password only, and a token can be the user name.
+func doHiding(c *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := c.Do(req)
+	var ue *neturl.Error
+	if errors.As(err, &ue) {
+		ue.URL = redactURL(ue.URL)
 	}
 	return resp, err
 }
@@ -95,26 +107,4 @@ func (pc *providerClient) emitAttempt(ctx context.Context, err error, delay time
 	ev.Err = pc.redactErr(err)
 	defer func() { _ = recover() }()
 	pc.opts.attempt(ev)
-}
-
-// redactedError carries err's text with the API key masked; the original
-// stays reachable through errors.Is/As.
-type redactedError struct {
-	msg string
-	err error
-}
-
-func (e *redactedError) Error() string { return e.msg }
-func (e *redactedError) Unwrap() error { return e.err }
-
-// redactErr masks the provider API key if a transport error echoed it.
-func (pc *providerClient) redactErr(err error) error {
-	k := pc.cfg.APIKey
-	if err == nil || k == "" {
-		return err
-	}
-	if m := err.Error(); strings.Contains(m, k) {
-		return &redactedError{msg: strings.ReplaceAll(m, k, "[redacted]"), err: err}
-	}
-	return err
 }

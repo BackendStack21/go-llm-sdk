@@ -102,7 +102,7 @@ func TestToolResult_IsError(t *testing.T) {
 	jsonEq(t, "gemini error response", fr["response"], `{"error":"disk full"}`)
 	// IsError outside the tool role is a config error.
 	pc := newProviderClient(ProviderConfig{ID: "x", Format: FormatOpenAI, BaseURL: "https://x"}, nil, nil)
-	_, _, err := pc.buildChatRequest(&ChatRequest{Messages: []Message{{Role: RoleUser, Content: "x", IsError: true}}}, "m", false)
+	_, _, err := pc.buildChatRequest(&ChatRequest{Messages: []Message{{Role: RoleUser, Content: "x", IsError: true}}}, "m", false, anthropicOffDisabled)
 	var ce *ConfigError
 	if !errors.As(err, &ce) {
 		t.Errorf("IsError on user: err = %v", err)
@@ -164,7 +164,7 @@ func TestToolResult_ContentParts(t *testing.T) {
 
 	// Parts stay forbidden on assistant/system turns.
 	pc := newProviderClient(ProviderConfig{ID: "x", Format: FormatOpenAI, BaseURL: "https://x"}, nil, nil)
-	_, _, err := pc.buildChatRequest(&ChatRequest{Messages: []Message{{Role: RoleAssistant, Parts: []ContentPart{TextPart("x")}}}}, "m", false)
+	_, _, err := pc.buildChatRequest(&ChatRequest{Messages: []Message{{Role: RoleAssistant, Parts: []ContentPart{TextPart("x")}}}}, "m", false, anthropicOffDisabled)
 	var ce *ConfigError
 	if !errors.As(err, &ce) {
 		t.Errorf("assistant parts: err = %v", err)

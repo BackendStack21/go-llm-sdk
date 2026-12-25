@@ -181,7 +181,7 @@ func TestM4Quirk_EmulationConfigErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pc := newProviderClient(ProviderConfig{ID: "gw", Format: FormatAnthropic, BaseURL: "https://x",
 				Quirks: Quirks{AnthropicToolJSON: true}}, nil, nil)
-			_, _, err := pc.buildChatRequest(tc.req, "claude", false)
+			_, _, err := pc.buildChatRequest(tc.req, "claude", false, anthropicOffDisabled)
 			var ce *ConfigError
 			if !errors.As(err, &ce) {
 				t.Fatalf("err = %v, want ConfigError", err)

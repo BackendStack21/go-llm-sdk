@@ -59,7 +59,7 @@ func TestMultimodalValidationBeforeNetwork(t *testing.T) {
 		{Role: RoleSystem, Parts: []ContentPart{ImagePart("image/png", []byte("x"))}},
 		{Role: RoleUser, Parts: []ContentPart{{Type: "bad", Text: "x"}}},
 	} {
-		if _, _, err := pc.buildChatRequest(&ChatRequest{Messages: []Message{m}}, "gpt-4o", false); err == nil {
+		if _, _, err := pc.buildChatRequest(&ChatRequest{Messages: []Message{m}}, "gpt-4o", false, anthropicOffDisabled); err == nil {
 			t.Fatalf("invalid content accepted: %+v", m)
 		}
 	}
@@ -71,7 +71,7 @@ func TestMultimodalAggregateImageCap(t *testing.T) {
 		parts = append(parts, ImagePart("image/png", make([]byte, 9<<20)))
 	}
 	pc := newProviderClient(ProviderConfig{Format: FormatOpenAI, BaseURL: "http://example.invalid"}, nil, nil)
-	if _, _, err := pc.buildChatRequest(&ChatRequest{Messages: []Message{{Role: RoleUser, Parts: parts}}}, "model", false); err == nil {
+	if _, _, err := pc.buildChatRequest(&ChatRequest{Messages: []Message{{Role: RoleUser, Parts: parts}}}, "model", false, anthropicOffDisabled); err == nil {
 		t.Fatal("aggregate image cap accepted oversized request")
 	}
 }
@@ -87,7 +87,7 @@ func TestPlainContentSerializationUnchanged(t *testing.T) {
 func TestMultimodalStreamRequestPath(t *testing.T) {
 	for _, format := range []Format{FormatOpenAI, FormatAnthropic, FormatGemini} {
 		pc := newProviderClient(ProviderConfig{Format: format, BaseURL: "http://example.invalid"}, nil, nil)
-		body, _, err := pc.buildChatRequest(multimodalRequest(), "model", true)
+		body, _, err := pc.buildChatRequest(multimodalRequest(), "model", true, anthropicOffDisabled)
 		if err != nil {
 			t.Fatalf("%s: %v", format, err)
 		}
@@ -122,7 +122,7 @@ func TestMultimodalJPGAliasNormalizedOnWire(t *testing.T) {
 
 func TestMultimodalEmptyTextPartRejected(t *testing.T) {
 	pc := newProviderClient(ProviderConfig{Format: FormatOpenAI, BaseURL: "http://127.0.0.1:1"}, nil, nil)
-	_, _, err := pc.buildChatRequest(&ChatRequest{Messages: []Message{{Role: RoleUser, Parts: []ContentPart{ImagePart("image/png", []byte("x")), {Type: ContentPartText}}}}}, "m", false)
+	_, _, err := pc.buildChatRequest(&ChatRequest{Messages: []Message{{Role: RoleUser, Parts: []ContentPart{ImagePart("image/png", []byte("x")), {Type: ContentPartText}}}}}, "m", false, anthropicOffDisabled)
 	if err == nil || !strings.Contains(err.Error(), "text part is empty") {
 		t.Fatalf("empty text part accepted: %v", err)
 	}

@@ -152,7 +152,7 @@ func TestGeminiModelPathEscaped(t *testing.T) {
 	pc := newProviderClient(ProviderConfig{ID: "g", Format: FormatGemini, BaseURL: "https://x"}, nil, nil)
 	req := &ChatRequest{Messages: []Message{{Role: RoleUser, Content: "x"}}}
 	for _, stream := range []bool{false, true} {
-		_, url, err := pc.buildChatRequest(req, "../../v1/files?x=", stream)
+		_, url, err := pc.buildChatRequest(req, "../../v1/files?x=", stream, anthropicOffDisabled)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -160,7 +160,7 @@ func TestGeminiModelPathEscaped(t *testing.T) {
 			t.Errorf("model not escaped: %s", url)
 		}
 	}
-	_, url, _ := pc.buildChatRequest(req, "gemini-2.5-flash", false)
+	_, url, _ := pc.buildChatRequest(req, "gemini-2.5-flash", false, anthropicOffDisabled)
 	if url != "https://x/v1beta/models/gemini-2.5-flash:generateContent" {
 		t.Errorf("plain model url = %s", url)
 	}
